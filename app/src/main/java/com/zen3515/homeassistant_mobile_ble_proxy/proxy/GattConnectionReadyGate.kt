@@ -1,35 +1,35 @@
 package com.zen3515.homeassistant_mobile_ble_proxy.proxy
 
+internal enum class GattServiceCachePolicy(val logLabel: String) {
+    LEGACY("legacy"),
+    PREFER_PLATFORM_CACHE("prefer-cache"),
+    FORCE_DISCOVERY("force-discovery");
+
+    val allowsPlatformCache: Boolean
+        get() = this != FORCE_DISCOVERY
+}
+
 /**
  * Tracks when an ESPHome Bluetooth connection may be reported as ready.
  *
- * A v3 connection with a client-side cache is ready as soon as Android reports
- * the link connected. A v3 connection without a cache must first complete fresh
- * service discovery; the GATT manager serializes that discovery behind its
- * initial MTU gate.
+ * V3 clients can use cached handles immediately after the ready response.
+ * The current Android session must be able to resolve those handles first.
+ * Legacy clients can still connect before requesting services.
  */
 internal class GattConnectionReadyGate(
-    private val requiresFreshServices: Boolean,
+    private val cachePolicy: GattServiceCachePolicy,
 ) {
     var isReady: Boolean = false
         private set
 
-    val isWaitingForFreshServices: Boolean
-        get() = requiresFreshServices && !isReady
-
-    fun onLinkConnected(): Boolean =
-        if (requiresFreshServices) {
-            false
-        } else {
-            markReady()
+    fun onLinkConnected(platformServicesLoaded: Boolean): Boolean =
+        when (cachePolicy) {
+            GattServiceCachePolicy.LEGACY -> markReady()
+            GattServiceCachePolicy.PREFER_PLATFORM_CACHE -> platformServicesLoaded && markReady()
+            GattServiceCachePolicy.FORCE_DISCOVERY -> false
         }
 
-    fun onFreshServicesDiscovered(): Boolean =
-        if (requiresFreshServices) {
-            markReady()
-        } else {
-            false
-        }
+    fun onServicesDiscovered(): Boolean = markReady()
 
     private fun markReady(): Boolean {
         if (isReady) {

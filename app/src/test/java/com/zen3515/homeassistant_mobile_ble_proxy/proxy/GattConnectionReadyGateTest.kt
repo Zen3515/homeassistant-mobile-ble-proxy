@@ -6,27 +6,46 @@ import org.junit.Test
 
 class GattConnectionReadyGateTest {
     @Test
-    fun cachedConnectionIsReadyWhenLinkConnects() {
-        val gate = GattConnectionReadyGate(requiresFreshServices = false)
+    fun legacyConnectionCanRequestServicesAfterLinkUp() {
+        val gate = GattConnectionReadyGate(GattServiceCachePolicy.LEGACY)
 
-        assertTrue(gate.onLinkConnected())
+        assertTrue(gate.onLinkConnected(platformServicesLoaded = false))
         assertTrue(gate.isReady)
-        assertFalse(gate.isWaitingForFreshServices)
-        assertFalse(gate.onFreshServicesDiscovered())
-        assertFalse(gate.onLinkConnected())
+        assertFalse(gate.onLinkConnected(platformServicesLoaded = false))
+        assertFalse(gate.onServicesDiscovered())
     }
 
     @Test
-    fun noCacheConnectionWaitsForFreshServices() {
-        val gate = GattConnectionReadyGate(requiresFreshServices = true)
+    fun cachedConnectionIsReadyAtLinkUpWithLocalServiceTable() {
+        val gate = GattConnectionReadyGate(GattServiceCachePolicy.PREFER_PLATFORM_CACHE)
 
-        assertFalse(gate.onLinkConnected())
-        assertFalse(gate.isReady)
-        assertTrue(gate.isWaitingForFreshServices)
-
-        assertTrue(gate.onFreshServicesDiscovered())
+        assertTrue(gate.onLinkConnected(platformServicesLoaded = true))
         assertTrue(gate.isReady)
-        assertFalse(gate.isWaitingForFreshServices)
-        assertFalse(gate.onFreshServicesDiscovered())
+        assertFalse(gate.onLinkConnected(platformServicesLoaded = true))
+        assertFalse(gate.onServicesDiscovered())
+    }
+
+    @Test
+    fun cachedConnectionWaitsForDiscoveryWithoutLocalServiceTable() {
+        val gate = GattConnectionReadyGate(GattServiceCachePolicy.PREFER_PLATFORM_CACHE)
+
+        assertFalse(gate.onLinkConnected(platformServicesLoaded = false))
+        assertFalse(gate.isReady)
+
+        assertTrue(gate.onServicesDiscovered())
+        assertTrue(gate.isReady)
+        assertFalse(gate.onServicesDiscovered())
+    }
+
+    @Test
+    fun forceDiscoveryWaitsEvenWithLocalServiceTable() {
+        val gate = GattConnectionReadyGate(GattServiceCachePolicy.FORCE_DISCOVERY)
+
+        assertFalse(gate.onLinkConnected(platformServicesLoaded = true))
+        assertFalse(gate.isReady)
+
+        assertTrue(gate.onServicesDiscovered())
+        assertTrue(gate.isReady)
+        assertFalse(gate.onServicesDiscovered())
     }
 }
