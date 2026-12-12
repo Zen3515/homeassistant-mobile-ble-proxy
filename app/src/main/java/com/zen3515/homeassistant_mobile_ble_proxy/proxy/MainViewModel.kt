@@ -43,12 +43,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }.stateIn(
         viewModelScope,
         SharingStarted.WhileSubscribed(5_000),
-        MainUiState(settings = initialSettings),
+        MainUiState(settings = initialSettings, runtime = ProxyRuntimeState.state.value),
     )
-
-    init {
-        refreshServiceRunningState()
-    }
 
     fun saveSettings(settings: ProxySettings) {
         val sanitizedNodeName = settings.nodeName
@@ -133,10 +129,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             ProxyServiceController.stop(appContext)
         }
-    }
-
-    fun refreshServiceRunningState() {
-        ProxyServiceController.reconcileObservedRunning(appContext)
     }
 
     fun clearRuntimeLogs() {

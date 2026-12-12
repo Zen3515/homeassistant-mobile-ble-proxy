@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.HaMobileBleProxy" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#101015</item>
+        <item name="android:colorAccent">#C9B5FF</item>
+    </style>
+</resources>

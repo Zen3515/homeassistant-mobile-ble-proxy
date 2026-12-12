@@ -40,7 +40,7 @@
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
-        android:roundIcon="@mipmap/ic_launcher_round"
+        android:roundIcon="@mipmap/ic_launcher"
         android:supportsRtl="true"
         android:theme="@style/Theme.HaMobileBleProxy">
         <activity
@@ -58,6 +58,13 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".proxy.TileStartActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity="${applicationId}.tilestart"
+            android:label="@string/qs_tile_label" />
+
         <service
             android:name=".proxy.BleProxyForegroundService"
             android:enabled="true"
@@ -67,18 +74,16 @@
 
         <service
             android:name=".proxy.BleProxyTileService"
-            android:enabled="true"
+            android:enabled="@bool/has_quick_settings_tile"
             android:exported="true"
             android:icon="@drawable/ic_qs_ble_proxy"
             android:label="@string/qs_tile_label"
-            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            tools:targetApi="n">
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
             </intent-filter>
 
-            <meta-data
-                android:name="android.service.quicksettings.ACTIVE_TILE"
-                android:value="true" />
             <meta-data
                 android:name="android.service.quicksettings.TOGGLEABLE_TILE"
                 android:value="true" />

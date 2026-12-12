@@ -145,7 +145,7 @@ class CrashReportFormatterTest {
     fun `crash handler terminates when Android supplied no delegate`() {
         var terminated = false
         val handler = PersistingUncaughtExceptionHandler(
-            persist = { _, _ -> Unit },
+            persist = { _, _ -> },
             delegate = null,
             terminateProcess = { terminated = true },
         )

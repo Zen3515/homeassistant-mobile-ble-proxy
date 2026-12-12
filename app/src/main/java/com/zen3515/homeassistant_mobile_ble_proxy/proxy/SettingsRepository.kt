@@ -131,14 +131,14 @@ class SettingsRepository(private val context: Context) {
 
     private fun encodeAdvertisementFilters(filters: List<AdvertisementFilterRule>): String {
         val array = JSONArray()
-        for (rule in filters) {
+        for ((id, enabled, macRegex, nameRegex, minRssi) in filters) {
             array.put(
                 JSONObject()
-                    .put("id", rule.id)
-                    .put("enabled", rule.enabled)
-                    .put("macRegex", rule.macRegex)
-                    .put("nameRegex", rule.nameRegex)
-                    .put("minRssi", rule.minRssi),
+                    .put("id", id)
+                    .put("enabled", enabled)
+                    .put("macRegex", macRegex)
+                    .put("nameRegex", nameRegex)
+                    .put("minRssi", minRssi),
             )
         }
         return array.toString()
@@ -188,7 +188,7 @@ class SettingsRepository(private val context: Context) {
                 )
             }
             targets
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             emptyList()
         }
     }

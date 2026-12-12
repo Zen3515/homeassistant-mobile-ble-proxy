@@ -19,6 +19,8 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import androidx.annotation.RequiresPermission
+import androidx.core.content.getSystemService
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import java.util.ArrayDeque
@@ -209,9 +211,9 @@ class BluetoothGattProxyManager(
         val teardownGuard = ConnectionTeardownGuard()
     }
 
-    private val bluetoothManager: BluetoothManager = context.getSystemService(BluetoothManager::class.java)
+    private val bluetoothManager: BluetoothManager? = context.getSystemService<BluetoothManager>()
     private val adapter: BluetoothAdapter?
-        get() = bluetoothManager.adapter
+        get() = bluetoothManager?.adapter
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val connections = linkedMapOf<Long, Connection>()
@@ -227,7 +229,7 @@ class BluetoothGattProxyManager(
                 return
             }
 
-            val device: BluetoothDevice = intent.getBluetoothDeviceExtraCompat(BluetoothDevice.EXTRA_DEVICE) ?: return
+            val device: BluetoothDevice = IntentCompat.getParcelableExtra(intent, BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java) ?: return
             val mac = device.address ?: return
             val address = ProxyIdentity.macToLong(mac)
             val bondState = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE)
@@ -672,7 +674,7 @@ class BluetoothGattProxyManager(
         }
 
         val gatt = try {
-            device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+            device.connectGattCompat(callback)
         } catch (securityException: SecurityException) {
             emit(Event.DeviceClearCache(address = address, success = false, error = ERROR_PERMISSION_DENIED))
             onError("Clear cache connection permission denied for ${device.address}: ${securityException.message}")
@@ -1147,7 +1149,7 @@ class BluetoothGattProxyManager(
 
         val callback = createGattCallback(address)
         val gatt = try {
-            device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+            device.connectGattCompat(callback)
         } catch (securityException: SecurityException) {
             emit(Event.DeviceConnection(address = address, connected = false, mtu = 0, error = ERROR_PERMISSION_DENIED))
             onError("Connection permission denied for $macAddress: ${securityException.message}")
@@ -1276,7 +1278,7 @@ class BluetoothGattProxyManager(
         return true
     }
 
-    private fun preparePostBondServiceRefresh(connection: Connection, reason: String) {
+    private fun preparePostBondServiceRefresh(connection: Connection) {
         val queuedCount = connection.pendingOperations.size
         if (queuedCount > 0) {
             connection.pendingOperations.clear()
@@ -1295,7 +1297,7 @@ class BluetoothGattProxyManager(
         }
 
         logInfo("GATT bond completed for ${connection.macAddress}; requesting authenticated service rediscovery")
-        requestServiceDiscovery(connection, reason)
+        requestServiceDiscovery(connection, "bond completed")
     }
 
     private fun beginInitialMtuNegotiation(connection: Connection) {
@@ -1453,6 +1455,14 @@ class BluetoothGattProxyManager(
         return true
     }
 
+    @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
+    private fun BluetoothDevice.connectGattCompat(callback: BluetoothGattCallback): BluetoothGatt? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+        } else {
+            connectGatt(context, false, callback)
+        }
+
     private fun createGattCallback(address: Long): BluetoothGattCallback {
         return object : BluetoothGattCallback() {
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
@@ -1601,13 +1611,13 @@ class BluetoothGattProxyManager(
                 }
             }
 
-            @Deprecated("Used for API 24-32 callback compatibility.")
+            @Deprecated("Used for the legacy callback on API 21–32.")
             override fun onCharacteristicRead(
                 gatt: BluetoothGatt,
                 characteristic: BluetoothGattCharacteristic,
                 status: Int,
             ) {
-                handleCharacteristicRead(gatt, characteristic, characteristicValueLegacy(characteristic), status)
+                handleCharacteristicRead(gatt, characteristicValueLegacy(characteristic), status)
             }
 
             override fun onCharacteristicRead(
@@ -1616,16 +1626,16 @@ class BluetoothGattProxyManager(
                 value: ByteArray,
                 status: Int,
             ) {
-                handleCharacteristicRead(gatt, characteristic, value, status)
+                handleCharacteristicRead(gatt, value, status)
             }
 
-            @Deprecated("Used for API 24-32 callback compatibility.")
+            @Deprecated("Used for the legacy callback on API 21–32.")
             override fun onDescriptorRead(
                 gatt: BluetoothGatt,
                 descriptor: BluetoothGattDescriptor,
                 status: Int,
             ) {
-                handleDescriptorRead(gatt, descriptor, descriptorValueLegacy(descriptor), status)
+                handleDescriptorRead(gatt, descriptorValueLegacy(descriptor), status)
             }
 
             override fun onDescriptorRead(
@@ -1634,10 +1644,9 @@ class BluetoothGattProxyManager(
                 status: Int,
                 value: ByteArray,
             ) {
-                handleDescriptorRead(gatt, descriptor, value, status)
+                handleDescriptorRead(gatt, value, status)
             }
 
-            @Suppress("UNUSED_PARAMETER")
             override fun onCharacteristicWrite(
                 gatt: BluetoothGatt,
                 ignoredCharacteristic: BluetoothGattCharacteristic,
@@ -1659,7 +1668,6 @@ class BluetoothGattProxyManager(
                 }
             }
 
-            @Suppress("UNUSED_PARAMETER")
             override fun onDescriptorWrite(
                 gatt: BluetoothGatt,
                 ignoredDescriptor: BluetoothGattDescriptor,
@@ -1714,7 +1722,7 @@ class BluetoothGattProxyManager(
                 }
             }
 
-            @Deprecated("Used for API 24-32 callback compatibility.")
+            @Deprecated("Used for the legacy callback on API 21–32.")
             override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
                 handleCharacteristicChanged(gatt, characteristic, characteristicValueLegacy(characteristic))
             }
@@ -1729,7 +1737,6 @@ class BluetoothGattProxyManager(
 
             private fun handleCharacteristicRead(
                 gatt: BluetoothGatt,
-                characteristic: BluetoothGattCharacteristic,
                 value: ByteArray,
                 status: Int,
             ) {
@@ -1757,7 +1764,6 @@ class BluetoothGattProxyManager(
 
             private fun handleDescriptorRead(
                 gatt: BluetoothGatt,
-                descriptor: BluetoothGattDescriptor,
                 value: ByteArray,
                 status: Int,
             ) {
@@ -1811,15 +1817,11 @@ class BluetoothGattProxyManager(
         }
     }
 
-    private fun hasConnectPermission(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-            return true
-        }
-        return ContextCompat.checkSelfPermission(
+    private fun hasConnectPermission(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.S || ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.BLUETOOTH_CONNECT,
         ) == PackageManager.PERMISSION_GRANTED
-    }
 
     private fun resolveDevice(adapter: BluetoothAdapter, address: Long): BluetoothDevice? {
         if (!hasConnectPermission()) {
@@ -1827,10 +1829,6 @@ class BluetoothGattProxyManager(
         }
         val macAddress = ProxyIdentity.longToMac(address)
         return runCatching { adapter.getRemoteDevice(macAddress) }.getOrNull()
-    }
-
-    private fun Intent.getBluetoothDeviceExtraCompat(name: String): BluetoothDevice? {
-        return IntentCompat.getParcelableExtra(this, name, BluetoothDevice::class.java)
     }
 
     private fun registerBondReceiverIfNeeded() {
@@ -1865,7 +1863,7 @@ class BluetoothGattProxyManager(
                     if (connection != null && connection.state == ConnectionState.CONNECTED) {
                         connection.emitPairingSuccessAfterDiscovery = true
                         logInfo("GATT bond state changed for ${connection.macAddress}: ${bondStateLabel(previousBondState)} -> ${bondStateLabel(bondState)}")
-                        preparePostBondServiceRefresh(connection, "bond completed")
+                        preparePostBondServiceRefresh(connection)
                     } else {
                         emit(Event.DevicePairing(address = address, paired = true, error = 0))
                     }
@@ -2058,18 +2056,14 @@ class BluetoothGattProxyManager(
         descriptor: BluetoothGattDescriptor,
         data: ByteArray,
     ): Boolean {
-        if (!hasConnectPermission()) {
-            return false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return hasConnectPermission() && writeDescriptorLegacy(gatt, descriptor, data)
         }
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            try {
-                gatt.writeDescriptor(descriptor, data) == BluetoothStatusCodes.SUCCESS
-            } catch (securityException: SecurityException) {
-                onError("Permission denied while writing descriptor: ${securityException.message}")
-                false
-            }
-        } else {
-            writeDescriptorLegacy(gatt, descriptor, data)
+        return try {
+            gatt.writeDescriptor(descriptor, data) == BluetoothStatusCodes.SUCCESS
+        } catch (securityException: SecurityException) {
+            onError("Permission denied while writing descriptor: ${securityException.message}")
+            false
         }
     }
 
@@ -2100,29 +2094,23 @@ class BluetoothGattProxyManager(
         return (getValueMethod.invoke(descriptor) as? ByteArray)?.copyOf() ?: ByteArray(0)
     }
 
-    private fun disconnectGattQuietly(gatt: BluetoothGatt, label: String): Boolean {
-        if (!hasConnectPermission()) {
-            return false
-        }
-        return try {
+    private fun disconnectGattQuietly(gatt: BluetoothGatt, label: String): Boolean =
+        hasConnectPermission() && try {
             gatt.disconnect()
             true
         } catch (securityException: SecurityException) {
             onError("Permission denied while disconnecting $label: ${securityException.message}")
             false
         }
-    }
 
-    private fun closeGattQuietly(gatt: BluetoothGatt, label: String): Boolean {
+    private fun closeGattQuietly(gatt: BluetoothGatt, label: String) {
         if (!hasConnectPermission()) {
-            return false
+            return
         }
-        return try {
+        try {
             gatt.close()
-            true
         } catch (securityException: SecurityException) {
             onError("Permission denied while closing $label: ${securityException.message}")
-            false
         }
     }
 

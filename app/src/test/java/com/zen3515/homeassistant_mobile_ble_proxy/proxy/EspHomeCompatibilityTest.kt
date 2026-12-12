@@ -11,7 +11,6 @@ class EspHomeCompatibilityTest {
         assertEquals("2026.8.0-dev-android", EspHomeCompatibility.VERSION)
         assertEquals(1, EspHomeCompatibility.API_VERSION_MAJOR)
         assertEquals(14, EspHomeCompatibility.API_VERSION_MINOR)
-        assertTrue(EspHomeCompatibility.VERSION.length <= 32)
     }
 
     @Test
@@ -22,6 +21,7 @@ class EspHomeCompatibilityTest {
         )
 
         assertEquals(EspHomeCompatibility.VERSION, attributes["version"])
+        assertTrue(attributes.getValue("version").length <= 32)
         assertEquals("AA:BB:CC:DD:EE:FF", attributes["mac"])
         assertEquals("ESP32", attributes["platform"])
         assertEquals("android", attributes["board"])

@@ -6,6 +6,9 @@ import android.bluetooth.BluetoothGatt
 interface BluetoothConnectionParamsController {
     val supportsExactParameters: Boolean
 
+    // Injected controllers can apply the request and return their platform's GATT status.
+    // The built-in fallback always reports that exact parameters are unsupported.
+    @Suppress("SameReturnValue", "UnusedParameters")
     fun apply(
         gatt: BluetoothGatt,
         request: EspHomeProtoCodec.ConnectionParamsRequest,

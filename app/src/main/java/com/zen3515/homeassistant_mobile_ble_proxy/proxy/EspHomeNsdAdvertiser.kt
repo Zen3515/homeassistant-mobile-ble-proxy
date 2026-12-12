@@ -7,6 +7,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
+import androidx.core.content.getSystemService
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.net.DatagramPacket
@@ -14,7 +15,10 @@ import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.MulticastSocket
+import java.net.NetworkInterface
+import java.net.SocketException
 import java.nio.charset.StandardCharsets
+import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -30,7 +34,7 @@ class EspHomeNsdAdvertiser(
     private val onError: (String) -> Unit,
     private val onLog: (String) -> Unit = {},
 ) {
-    private val connectivityManager = context.getSystemService(ConnectivityManager::class.java)
+    private val connectivityManager = context.getSystemService<ConnectivityManager>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var announcerJob: Job? = null
     private var endpointRefreshJob: Job? = null
@@ -172,7 +176,7 @@ class EspHomeNsdAdvertiser(
         activeGoodbyePacket = goodbyePacket
         activeMulticastAddress = multicastAddress
         announcerJob = scope.launch {
-            val socket = createSocket(endpoint.network) ?: run {
+            val socket = createSocket(endpoint) ?: run {
                 synchronized(this@EspHomeNsdAdvertiser) {
                     if (generation == announcementGeneration && activeEndpoint == endpoint) {
                         activeEndpoint = null
@@ -200,12 +204,12 @@ class EspHomeNsdAdvertiser(
                         )
                     }
                     if (index < INITIAL_ANNOUNCE_BURST_COUNT - 1) {
-                        delay(INITIAL_ANNOUNCE_BURST_INTERVAL_MS)
+                        delay(INITIAL_ANNOUNCE_BURST_INTERVAL_MS.milliseconds)
                     }
                 }
                 onLog("mDNS announcer running (interval=${PERIODIC_ANNOUNCE_INTERVAL_MS}ms)")
                 while (isActive) {
-                    delay(PERIODIC_ANNOUNCE_INTERVAL_MS)
+                    delay(PERIODIC_ANNOUNCE_INTERVAL_MS.milliseconds)
                     sendPacket(socket, announcePacket, multicastAddress)
                 }
             } catch (_: CancellationException) {
@@ -304,7 +308,7 @@ class EspHomeNsdAdvertiser(
             }
             endpointRefreshJob?.cancel()
             endpointRefreshJob = scope.launch {
-                delay(NETWORK_RESELECT_DEBOUNCE_MS)
+                delay(NETWORK_RESELECT_DEBOUNCE_MS.milliseconds)
                 synchronized(this@EspHomeNsdAdvertiser) {
                     refreshEndpointLocked(reason)
                 }
@@ -312,25 +316,31 @@ class EspHomeNsdAdvertiser(
         }
     }
 
-    private fun createSocket(network: Network): MulticastSocket? {
+    private fun createSocket(endpoint: SelectedEndpoint): MulticastSocket? {
         return runCatching {
-            runCatching {
-                MulticastSocket(null).apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(MDNS_PORT))
-                    timeToLive = MDNS_PACKET_TTL
-                    network.bindSocket(this)
+            val socket = MulticastSocket(null)
+            try {
+                socket.reuseAddress = true
+                try {
+                    socket.bind(InetSocketAddress(MDNS_PORT))
+                } catch (_: SocketException) {
+                    onLog("mDNS socket bind to :$MDNS_PORT failed, falling back to ephemeral source port")
+                    socket.bind(InetSocketAddress(0))
                 }
-            }.getOrElse {
-                onLog("mDNS socket bind to :$MDNS_PORT failed, falling back to ephemeral source port")
-                MulticastSocket().apply {
-                    reuseAddress = true
-                    timeToLive = MDNS_PACKET_TTL
-                    network.bindSocket(this)
+                socket.timeToLive = MDNS_PACKET_TTL
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+                    endpoint.network.bindSocket(socket)
+                } else {
+                    socket.networkInterface = NetworkInterface.getByInetAddress(endpoint.ipv4Address)
+                        ?: throw SocketException("No multicast interface for ${endpoint.ipv4Address.hostAddress}")
                 }
+                socket
+            } catch (error: Exception) {
+                socket.close()
+                throw error
             }
         }.onFailure { error ->
-            onError("Unable to create mDNS socket for network $network: ${error.message}")
+            onError("Unable to create mDNS socket for network ${endpoint.network}: ${error.message}")
         }.getOrNull()
     }
 
@@ -484,7 +494,14 @@ class EspHomeNsdAdvertiser(
             return null
         }
 
-        val activeNetwork = manager.activeNetwork
+        val activeNetwork = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            manager.activeNetwork
+        } else {
+            @Suppress("DEPRECATION")
+            manager.activeNetworkInfo?.type?.let { type ->
+                allNetworks.firstOrNull { manager.getNetworkInfo(it)?.type == type }
+            }
+        }
         val candidates = endpoints.map { endpoint ->
             NsdEndpointCandidate(
                 endpoint = endpoint,
@@ -534,7 +551,6 @@ class EspHomeNsdAdvertiser(
     }
 
     companion object {
-        @Suppress("SpellCheckingInspection")
         private const val ESPHOME_SERVICE_TYPE = "_esphomelib._tcp.local"
         private const val DNS_SD_META_QUERY = "_services._dns-sd._udp.local"
         private const val MDNS_MULTICAST_IPV4 = "224.0.0.251"
@@ -568,7 +584,7 @@ class EspHomeNsdAdvertiser(
         val port: Int,
     )
 
-    private data class DnsRecord(
+    private class DnsRecord(
         val name: String,
         val type: Int,
         val klass: Int,

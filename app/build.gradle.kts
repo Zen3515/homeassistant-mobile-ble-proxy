@@ -40,7 +40,7 @@ android {
 
     defaultConfig {
         applicationId = "com.zen3515.homeassistant_mobile_ble_proxy"
-        minSdk = 24
+        minSdk = 21
         targetSdk = 36
         versionCode = releaseVersionCode
         versionName = releaseVersionName
@@ -78,9 +78,42 @@ android {
     buildFeatures {
         compose = true
     }
+    lint {
+        checkTestSources = true
+    }
 }
 
+// AGP 9.5 looks in the AAR root for lint.jar. Its android-lint transform finds the extracted checks in jars/.
+val lifecycleLint = libs.androidx.lifecycle.runtime.lint.get()
+fun Configuration.bundledLintRules() = incoming.artifactView {
+    isLenient = true
+    attributes.attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, "android-lint")
+    val lifecycleModule = lifecycleLint.module
+    val lintVersion = lifecycleLint.version
+    componentFilter { id ->
+        id !is ModuleComponentIdentifier || id.moduleIdentifier != lifecycleModule || id.version == lintVersion
+    }
+}.files
+
+val lifecycleLintClasspath = configurations.create("lifecycleLintClasspath") {
+    isCanBeConsumed = false
+    isTransitive = false
+}
+androidComponents.onVariants { variant ->
+    dependencies.add("lintChecks", variant.runtimeConfiguration.bundledLintRules())
+}
+
+val composePlatform = configurations.create("composePlatform") {
+    isCanBeConsumed = false
+    isCanBeResolved = false
+}
+configurations.implementation { extendsFrom(composePlatform) }
+configurations.androidTestImplementation { extendsFrom(composePlatform) }
+
 dependencies {
+    lifecycleLintClasspath(variantOf(libs.androidx.lifecycle.runtime.lint) { artifactType("aar") })
+    lintChecks(lifecycleLintClasspath.bundledLintRules())
+    composePlatform(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)
@@ -90,7 +123,6 @@ dependencies {
     implementation(libs.protobuf.javalite)
     implementation(libs.bouncycastle.bcprov)
     implementation(libs.kotlinx.coroutines.android)
-    implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.graphics)
     implementation(libs.androidx.compose.ui.tooling.preview)
@@ -100,7 +132,6 @@ dependencies {
     testImplementation(libs.json)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
-    androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     debugImplementation(libs.androidx.compose.ui.tooling)
     debugImplementation(libs.androidx.compose.ui.test.manifest)

@@ -1,5 +1,3 @@
-@file:Suppress("SpellCheckingInspection")
-
 package com.zen3515.homeassistant_mobile_ble_proxy.proxy
 
 import com.google.protobuf.CodedInputStream
@@ -110,6 +108,8 @@ object EspHomeProtoCodec {
         val handle: Int,
     )
 
+    // Mirrors ESPHome ServiceArgType, including the argument types our services do not use.
+    @Suppress("unused")
     enum class ServiceArgType(val protoValue: Int) {
         BOOL(0),
         INT(1),
@@ -569,19 +569,19 @@ object EspHomeProtoCodec {
     fun encodeGattGetServicesResponse(address: Long, services: List<GattService>): ByteArray {
         return encode {
             writeUInt64(1, address)
-            for (service in services) {
+            for ((serviceUuid, serviceHandle, characteristics) in services) {
                 val servicePayload = encode {
-                    writeUuidField(1, service.uuid)
-                    writeUInt32(2, service.handle)
-                    for (characteristic in service.characteristics) {
+                    writeGattUuid(serviceUuid)
+                    writeUInt32(2, serviceHandle)
+                    for ((characteristicUuid, characteristicHandle, properties, descriptors) in characteristics) {
                         val characteristicPayload = encode {
-                            writeUuidField(1, characteristic.uuid)
-                            writeUInt32(2, characteristic.handle)
-                            writeUInt32(3, characteristic.properties)
-                            for (descriptor in characteristic.descriptors) {
+                            writeGattUuid(characteristicUuid)
+                            writeUInt32(2, characteristicHandle)
+                            writeUInt32(3, properties)
+                            for ((descriptorUuid, descriptorHandle) in descriptors) {
                                 val descriptorPayload = encode {
-                                    writeUuidField(1, descriptor.uuid)
-                                    writeUInt32(2, descriptor.handle)
+                                    writeGattUuid(descriptorUuid)
+                                    writeUInt32(2, descriptorHandle)
                                 }
                                 writeNestedMessage(4, descriptorPayload)
                             }
@@ -673,12 +673,12 @@ object EspHomeProtoCodec {
 
     fun encodeRawAdvertisementsResponse(advertisements: List<RawAdvertisement>): ByteArray {
         return encode {
-            for (advertisement in advertisements) {
+            for ((address, rssi, addressType, data) in advertisements) {
                 val nested = encode {
-                    writeUInt64(1, advertisement.address)
-                    writeSInt32(2, advertisement.rssi)
-                    writeUInt32(3, advertisement.addressType)
-                    writeByteArray(4, advertisement.data)
+                    writeUInt64(1, address)
+                    writeSInt32(2, rssi)
+                    writeUInt32(3, addressType)
+                    writeByteArray(4, data)
                 }
                 writeNestedMessage(1, nested)
             }
@@ -763,9 +763,9 @@ object EspHomeProtoCodec {
         writeRawBytes(payload)
     }
 
-    private fun CodedOutputStream.writeUuidField(fieldNumber: Int, uuid: UUID) {
-        writeUInt64(fieldNumber, uuid.mostSignificantBits)
-        writeUInt64(fieldNumber, uuid.leastSignificantBits)
+    private fun CodedOutputStream.writeGattUuid(uuid: UUID) {
+        writeUInt64(1, uuid.mostSignificantBits)
+        writeUInt64(1, uuid.leastSignificantBits)
     }
 
     private inline fun parse(
@@ -788,7 +788,7 @@ object EspHomeProtoCodec {
     private inline fun encode(writer: CodedOutputStream.() -> Unit): ByteArray {
         val outputStream = ByteArrayOutputStream()
         val coded = CodedOutputStream.newInstance(outputStream)
-        coded.writer()
+        writer(coded)
         coded.flush()
         return outputStream.toByteArray()
     }

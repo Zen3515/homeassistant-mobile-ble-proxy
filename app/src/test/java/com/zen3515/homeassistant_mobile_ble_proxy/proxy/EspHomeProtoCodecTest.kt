@@ -405,7 +405,7 @@ class EspHomeProtoCodecTest {
     private fun encodeProto(writer: CodedOutputStream.() -> Unit): ByteArray {
         val output = ByteArrayOutputStream()
         val coded = CodedOutputStream.newInstance(output)
-        coded.writer()
+        writer(coded)
         coded.flush()
         return output.toByteArray()
     }

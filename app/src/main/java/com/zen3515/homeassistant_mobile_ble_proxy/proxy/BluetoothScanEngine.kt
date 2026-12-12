@@ -12,9 +12,11 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.location.LocationManager
+import androidx.core.content.getSystemService
 import androidx.core.content.ContextCompat
 import androidx.core.location.LocationManagerCompat
 import java.io.ByteArrayOutputStream
+import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -46,14 +48,14 @@ data class RawAdvertisement(
         result = 31 * result + rssi
         result = 31 * result + addressType
         result = 31 * result + data.contentHashCode()
-        result = 31 * result + (name?.hashCode() ?: 0)
+        result = 31 * result + name.hashCode()
         return result
     }
 }
 
 class BluetoothScanEngine(
     private val context: Context,
-    managedTargetDevices: List<ManagedTargetDevice>,
+    private var managedTargetDevices: List<ManagedTargetDevice>,
     private val onAdvertisement: (RawAdvertisement) -> Unit,
     private val onStateChanged: (RuntimeScannerState) -> Unit,
     private val onProfileChanged: (ScanProfile?) -> Unit = {},
@@ -61,9 +63,9 @@ class BluetoothScanEngine(
     private val onLog: (String) -> Unit = {},
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val bluetoothManager: BluetoothManager = context.getSystemService(BluetoothManager::class.java)
+    private val bluetoothManager: BluetoothManager? = context.getSystemService<BluetoothManager>()
     private val adapter: BluetoothAdapter?
-        get() = bluetoothManager.adapter
+        get() = bluetoothManager?.adapter
 
     private val retryLock = Any()
     private val managedTargetDevicesLock = Any()
@@ -92,7 +94,6 @@ class BluetoothScanEngine(
     private var activeProfile: ScanProfile? = null
     @Volatile
     private var lastFilterDescription: String = "broad"
-    private var managedTargetDevices: List<ManagedTargetDevice> = managedTargetDevices
 
     private val callback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -156,17 +157,13 @@ class BluetoothScanEngine(
         }
     }
 
-    fun hasPlatformEligibleManagedTargetDevices(): Boolean {
-        return platformEligibleTargetCount(currentManagedTargetDevices()) > 0
-    }
-
     fun isRunning(): Boolean = running
 
     fun currentProfile(): ScanProfile = activeProfile ?: configuredProfile
 
     /**
      * Temporarily stops scanning for a ble_adv transmit burst and captures the complete state
-     * needed to restore the same scan session afterwards.
+     * needed to restore the same scan session afterward.
      */
     @Synchronized
     internal fun pauseForAdvertising(): BluetoothScanPauseToken {
@@ -279,10 +276,10 @@ class BluetoothScanEngine(
                 ScannerMode.PASSIVE -> "low_power"
                 ScannerMode.ACTIVE -> "low_latency"
             }
-            lastFilterDescription = when {
-                profile == ScanProfile.UNLOCKED_BROAD -> "unlocked-broad"
-                profile == ScanProfile.LOCKED_TARGETED -> "locked-targeted"
-                else -> "locked-broad-fallback"
+            lastFilterDescription = when (profile) {
+                ScanProfile.UNLOCKED_BROAD -> "unlocked-broad"
+                ScanProfile.LOCKED_TARGETED -> "locked-targeted"
+                ScanProfile.LOCKED_BROAD_FALLBACK -> "locked-broad-fallback"
             }
             onLog(
                 "BLE scan profile: profile=${profile.name}, " +
@@ -391,7 +388,7 @@ class BluetoothScanEngine(
                     "after $failureName (code=$errorCode, attempt=$attempt)",
             )
             retryJob = scope.launch {
-                delay(SCAN_FAILED_RETRY_DELAY_MS)
+                delay(SCAN_FAILED_RETRY_DELAY_MS.milliseconds)
                 synchronized(retryLock) {
                     retryJob = null
                 }
@@ -426,7 +423,7 @@ class BluetoothScanEngine(
     }
 
     private fun isLocationServiceEnabled(): Boolean {
-        val manager = context.getSystemService(LocationManager::class.java) ?: return false
+        val manager = context.getSystemService<LocationManager>() ?: return false
         return LocationManagerCompat.isLocationEnabled(manager)
     }
 
@@ -438,7 +435,6 @@ class BluetoothScanEngine(
         return ScanSettings.Builder()
             .setScanMode(scanMode)
             .setReportDelay(0)
-            .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
             .build()
     }
 
@@ -451,11 +447,11 @@ class BluetoothScanEngine(
             return emptyList()
         }
         val filters = mutableListOf<ScanFilter>()
-        for (target in targets) {
-            if (!target.enableLockScreenScan) continue
+        for ((_, macAddress, name, enableLockScreenScan) in targets) {
+            if (!enableLockScreenScan) continue
 
-            val exactMac = ProxyIdentity.normalizeMacAddress(target.macAddress)
-            val exactName = target.name.trim().ifEmpty { null }
+            val exactMac = ProxyIdentity.normalizeMacAddress(macAddress)
+            val exactName = name.trim().ifEmpty { null }
             if (exactMac == null && exactName == null) {
                 continue
             }

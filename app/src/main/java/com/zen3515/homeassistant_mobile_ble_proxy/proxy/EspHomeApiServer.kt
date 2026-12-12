@@ -21,6 +21,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.time.Duration.Companion.milliseconds
 
 class EspHomeApiServer(
     private val context: Context,
@@ -75,11 +76,7 @@ class EspHomeApiServer(
                     val hasSubscribers = synchronized(clientsLock) {
                         clients.any { it.subscribedAdvertisements }
                     }
-                    if (!closed.get() && hasSubscribers) {
-                        scannerEngine.resumeAfterAdvertising(pauseToken)
-                    } else {
-                        false
-                    }
+                    !closed.get() && hasSubscribers && scannerEngine.resumeAfterAdvertising(pauseToken)
                 },
             ),
             receiver = BleAdvProxyManager(
@@ -154,16 +151,16 @@ class EspHomeApiServer(
             acceptLoop(socket)
         }
         advertisementFlushJob = scope.launch {
-            val flushIntervalMs = settings.advertisementFlushIntervalMs.toLong()
+            val flushInterval = settings.advertisementFlushIntervalMs.milliseconds
             while (isActive) {
-                delay(flushIntervalMs)
+                delay(flushInterval)
                 flushPendingAdvertisements()
             }
         }
         if (bleAdvRuntime != null) {
             bleAdvEventJob = scope.launch {
                 for ((address, data) in bleAdvEvents) {
-                    processBleAdvRawRecv(address, data)
+                    processRawAdvertisement(address, data)
                 }
             }
         }
@@ -212,7 +209,7 @@ class EspHomeApiServer(
 
     fun publishAdvertisement(advertisement: RawAdvertisement) {
         if (closed.get()) return
-        handleBleAdvRawRecv(advertisement)
+        queueRawAdvertisement(advertisement)
         lastAdvertisementReceivedAtMs = SystemClock.elapsedRealtime()
         receivedAdvertisements += 1
         if (receivedAdvertisements == 1L || receivedAdvertisements % 1000L == 0L) {
@@ -320,11 +317,7 @@ class EspHomeApiServer(
         }
 
         val lowRateReason = evaluateLowRateScannerHealth(now)
-        if (lowRateReason != null) {
-            return restartScannerForRecovery(lowRateReason, now)
-        }
-
-        return false
+        return lowRateReason != null && restartScannerForRecovery(lowRateReason, now)
     }
 
     fun onScannerStateChanged(state: RuntimeScannerState) {
@@ -361,7 +354,7 @@ class EspHomeApiServer(
                 }
             }
             clientJob.invokeOnCompletion {
-                // Also closes sockets whose coroutine was cancelled before its body started.
+                // Also closes sockets whose coroutine was canceled before its body started.
                 runCatching { clientSocket.close() }
             }
         }
@@ -376,8 +369,8 @@ class EspHomeApiServer(
         val remoteAddress = socket.inetAddress?.hostAddress ?: socket.remoteSocketAddress.toString()
 
         val session = runCatching {
-            val input = socket.getInputStream()
-            val output = socket.getOutputStream()
+            val input = socket.inputStream
+            val output = socket.outputStream
 
             val transport: EspHomeTransport = if (noisePsk != null) {
                 EspHomeNoiseTransport(
@@ -401,8 +394,8 @@ class EspHomeApiServer(
                 log("Rejected plaintext probe from $remoteAddress on encrypted API")
                 // Hint plaintext clients that this endpoint requires Noise encryption.
                 runCatching {
-                    socket.getOutputStream().write(REQUIRES_ENCRYPTION_HINT_FRAME)
-                    socket.getOutputStream().flush()
+                    socket.outputStream.write(REQUIRES_ENCRYPTION_HINT_FRAME)
+                    socket.outputStream.flush()
                 }
             }
             runCatching { socket.close() }
@@ -488,8 +481,7 @@ class EspHomeApiServer(
     }
 
     private fun handleFrame(session: ClientSession, frame: EspHomeFrameCodec.Frame): Boolean {
-        if (closed.get()) return false
-        return when (frame.typeId) {
+        return !closed.get() && when (frame.typeId) {
             EspHomeMessageType.HELLO_REQUEST -> {
                 if (!EspHomeProtoCodec.canParse(frame.payload)) {
                     return false
@@ -538,13 +530,13 @@ class EspHomeApiServer(
                             name = ADAPTER_NAME_OBJECT_ID,
                         ),
                     )
-                    for (service in BLE_ADV_SERVICES) {
+                    for ((name, key, args) in BLE_ADV_SERVICES) {
                         session.send(
                             EspHomeMessageType.LIST_ENTITIES_SERVICES_RESPONSE,
                             EspHomeProtoCodec.encodeListEntitiesServicesResponse(
-                                name = service.name,
-                                key = service.key,
-                                args = service.args,
+                                name = name,
+                                key = key,
+                                args = args,
                             ),
                         )
                     }
@@ -703,9 +695,9 @@ class EspHomeApiServer(
         when (request.key) {
             SERVICE_SETUP_KEY -> {
                 val ignDuration = request.args.getOrNull(0)?.float ?: 0f
-                val ignoredCids = request.args.getOrNull(1)?.floatArray ?: emptyList()
+                val ignoredCompanyIds = request.args.getOrNull(1)?.floatArray ?: emptyList()
                 val ignoredMacs = request.args.getOrNull(2)?.stringArray ?: emptyList()
-                runtime.receiver.handleSetup(ignDuration, ignoredCids, ignoredMacs)
+                runtime.receiver.handleSetup(ignDuration, ignoredCompanyIds, ignoredMacs)
             }
 
             SERVICE_ADV_V0_KEY -> {
@@ -720,10 +712,10 @@ class EspHomeApiServer(
                 val raw = request.args.getOrNull(0)?.string ?: return
                 val duration = request.args.getOrNull(1)?.float ?: 0f
                 val repeat = (request.args.getOrNull(2)?.float ?: 1f).toInt().coerceAtLeast(1)
-                val ignoredAdvs = request.args.getOrNull(3)?.stringArray ?: emptyList()
+                val ignoredAdvertisements = request.args.getOrNull(3)?.stringArray ?: emptyList()
                 val ignDuration = request.args.getOrNull(4)?.float ?: 0f
                 runtime.advertiser.enqueue(raw, duration, repeat)
-                runtime.receiver.registerIgnoredAdvertisements(ignoredAdvs, ignDuration)
+                runtime.receiver.registerIgnoredAdvertisements(ignoredAdvertisements, ignDuration)
             }
 
             else -> log("Unknown ExecuteServiceRequest key=${request.key}")
@@ -735,7 +727,7 @@ class EspHomeApiServer(
      * pre-filtering happens here; dupe matching and the socket write are handed to [bleAdvEvents]
      * so we never touch the network from the main thread (NetworkOnMainThreadException).
      */
-    private fun handleBleAdvRawRecv(advertisement: RawAdvertisement) {
+    private fun queueRawAdvertisement(advertisement: RawAdvertisement) {
         val runtime = bleAdvRuntime ?: return
         if (!runtime.receiver.setupDone) return
         val hasHomeassistantServicesSubscriber = synchronized(clientsLock) {
@@ -746,7 +738,7 @@ class EspHomeApiServer(
         bleAdvEvents.trySend(advertisement.address to advertisement.data)
     }
 
-    private fun processBleAdvRawRecv(address: Long, data: ByteArray) {
+    private fun processRawAdvertisement(address: Long, data: ByteArray) {
         val runtime = bleAdvRuntime ?: return
         val macAddress = ProxyIdentity.longToMac(address)
         val event = runtime.receiver.onRawRecv(macAddress, data) ?: return
@@ -767,7 +759,7 @@ class EspHomeApiServer(
                 if (autoPairMacsSet.contains(macAddress)) {
                     log("Auto-pairing triggered for $macAddress upon connection")
                     scope.launch {
-                        delay(50)
+                        delay(50.milliseconds)
                         gattManager.createBondIfUnbonded(event.address)
                     }
                 }
@@ -775,10 +767,7 @@ class EspHomeApiServer(
 
             is BluetoothGattProxyManager.Event.DeviceConnection -> {
                 if (!event.connected) {
-                    clearAdvertisementRuntimeStateForAddress(
-                        address = event.address,
-                        reason = "GATT disconnect",
-                    )
+                    clearAdvertisementRuntimeStateForAddress(event.address)
                 }
 
                 broadcast(
@@ -986,7 +975,7 @@ class EspHomeApiServer(
             return
         }
         val batch = synchronized(pendingAdvertisementsLock) {
-            drainPendingAdvertisementsLocked(ADVERTISEMENT_BATCH_SIZE)
+            drainPendingAdvertisementsLocked()
         }
         sendAdvertisementBatch(batch)
     }
@@ -1222,12 +1211,11 @@ class EspHomeApiServer(
         }
     }
 
-    private fun drainPendingAdvertisementsLocked(maxCount: Int): List<RawAdvertisement> {
+    private fun drainPendingAdvertisementsLocked(): List<RawAdvertisement> {
         if (pendingAdvertisements.isEmpty()) {
             return emptyList()
         }
-        val count = minOf(maxCount, pendingAdvertisements.size)
-        val addressesToDrain = pendingAdvertisements.keys.take(count)
+        val addressesToDrain = pendingAdvertisements.keys.take(ADVERTISEMENT_BATCH_SIZE)
         val drained = ArrayList<RawAdvertisement>(addressesToDrain.size)
         for (address in addressesToDrain) {
             val pending = pendingAdvertisements[address] ?: continue
@@ -1239,21 +1227,8 @@ class EspHomeApiServer(
 
     private fun broadcast(typeId: Int, payload: ByteArray, filter: (ClientSession) -> Boolean) {
         val sessions = synchronized(clientsLock) { clients.filter(filter) }
-        if (sessions.isEmpty()) {
-            return
-        }
-
         for (session in sessions) {
-            runCatching {
-                session.send(typeId, payload)
-            }.onFailure {
-                log(
-                    "Send failed (${messageTypeName(typeId)}) to ${session.remoteAddress}: " +
-                        "${it.javaClass.simpleName}: ${it.message}",
-                )
-                session.closeQuietly()
-                unregisterClient(session)
-            }
+            sendToSession(session, typeId, payload)
         }
     }
 
@@ -1302,16 +1277,10 @@ class EspHomeApiServer(
     private fun pendingQueueStats(): PendingQueueStats {
         return synchronized(pendingAdvertisementsLock) {
             val pendingSize = pendingAdvertisements.size
-            val pendingCapacity = MAX_PENDING_ADVERTISEMENTS
-            val utilizationPercent = if (pendingCapacity <= 0) {
-                0
-            } else {
-                (pendingSize * 100) / pendingCapacity
-            }
             PendingQueueStats(
                 pendingSize = pendingSize,
-                pendingCapacity = pendingCapacity,
-                pendingUtilizationPercent = utilizationPercent,
+                pendingCapacity = MAX_PENDING_ADVERTISEMENTS,
+                pendingUtilizationPercent = (pendingSize * 100) / MAX_PENDING_ADVERTISEMENTS,
                 observedFingerprintCount = lastObservedAtByFingerprint.size,
             )
         }
@@ -1367,7 +1336,7 @@ class EspHomeApiServer(
         }
     }
 
-    private fun clearAdvertisementRuntimeStateForAddress(address: Long, reason: String) {
+    private fun clearAdvertisementRuntimeStateForAddress(address: Long) {
         var removedObservedFingerprints = 0
         val removedPending = synchronized(pendingAdvertisementsLock) {
             val hadPending = pendingAdvertisements.containsKey(address)
@@ -1394,7 +1363,7 @@ class EspHomeApiServer(
         if (removedPending || removedObservedFingerprints > 0 || removedDedup || removedThrottle) {
             log(
                 "Cleared advertisement runtime state for ${ProxyIdentity.longToMac(address)} " +
-                    "after $reason: pending=$removedPending, observed=$removedObservedFingerprints, " +
+                    "after GATT disconnect: pending=$removedPending, observed=$removedObservedFingerprints, " +
                     "dedup=$removedDedup, throttle=$removedThrottle",
             )
         }
@@ -1495,16 +1464,16 @@ class EspHomeApiServer(
         }
 
         val compiled = mutableListOf<CompiledAdvertisementFilterRule>()
-        for (rule in rules) {
-            if (!rule.enabled) {
+        for ((id, enabled, macPattern, namePattern, minRssi) in rules) {
+            if (!enabled) {
                 continue
             }
 
-            val macRegexString = rule.macRegex.trim()
-            val nameRegexString = rule.nameRegex.trim()
-            val hasRssiConstraint = rule.minRssi > NO_RSSI_FILTER_CONSTRAINT
+            val macRegexString = macPattern.trim()
+            val nameRegexString = namePattern.trim()
+            val hasRssiConstraint = minRssi > NO_RSSI_FILTER_CONSTRAINT
             if (macRegexString.isEmpty() && nameRegexString.isEmpty() && !hasRssiConstraint) {
-                log("Ignoring advertisement filter ${rule.id}: no MAC/name regex or RSSI threshold")
+                log("Ignoring advertisement filter $id: no MAC/name regex or RSSI threshold")
                 continue
             }
 
@@ -1514,7 +1483,7 @@ class EspHomeApiServer(
                 null
             }
             if (macRegexString.isNotEmpty() && macRegex == null) {
-                log("Ignoring advertisement filter ${rule.id}: invalid MAC regex ($macRegexString)")
+                log("Ignoring advertisement filter $id: invalid MAC regex ($macRegexString)")
                 continue
             }
 
@@ -1524,14 +1493,14 @@ class EspHomeApiServer(
                 null
             }
             if (nameRegexString.isNotEmpty() && nameRegex == null) {
-                log("Ignoring advertisement filter ${rule.id}: invalid name regex ($nameRegexString)")
+                log("Ignoring advertisement filter $id: invalid name regex ($nameRegexString)")
                 continue
             }
 
             compiled += CompiledAdvertisementFilterRule(
                 macRegex = macRegex,
                 nameRegex = nameRegex,
-                minRssi = rule.minRssi.coerceIn(-127, 0),
+                minRssi = minRssi.coerceIn(-127, 0),
                 hasRssiConstraint = hasRssiConstraint,
             )
         }
@@ -1544,10 +1513,8 @@ class EspHomeApiServer(
     }
 
     private fun matchesConfiguredAdvertisementFilters(advertisement: RawAdvertisement): Boolean {
-        if (compiledAdvertisementFilters.isEmpty()) {
-            return true
-        }
-        return compiledAdvertisementFilters.any { it.matches(advertisement) }
+        return compiledAdvertisementFilters.isEmpty() ||
+            compiledAdvertisementFilters.any { it.matches(advertisement) }
     }
 
     private data class ServiceDef(

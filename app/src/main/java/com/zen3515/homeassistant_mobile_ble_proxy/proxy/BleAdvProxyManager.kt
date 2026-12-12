@@ -22,7 +22,7 @@ class BleAdvProxyManager(
     private var ignoredMacs: Set<String> = emptySet()
     private val dupePackets = mutableListOf<DupeEntry>()
 
-    private data class DupeEntry(val data: ByteArray, var expiresAtMs: Long)
+    private class DupeEntry(val data: ByteArray, var expiresAtMs: Long)
 
     fun handleSetup(ignDurationMs: Float, ignoredCids: List<Float>, ignoredMacsList: List<String>) {
         synchronized(lock) {

@@ -217,7 +217,7 @@ object CrashDiagnostics {
     private fun ApplicationExitInfo.toSnapshot(): ProcessExitSnapshot {
         val trace = if (reason == ApplicationExitInfo.REASON_ANR) {
             runCatching {
-                traceInputStream?.use { input -> readBoundedUtf8(input, MAX_TRACE_BYTES) }
+                traceInputStream?.use(::readTrace)
             }.getOrNull()
         } else {
             null
@@ -298,11 +298,11 @@ object CrashDiagnostics {
         }
     }
 
-    private fun readBoundedUtf8(input: java.io.InputStream, maxBytes: Int): String {
-        val output = ByteArrayOutputStream(minOf(maxBytes, 8 * 1024))
+    private fun readTrace(input: java.io.InputStream): String {
+        val output = ByteArrayOutputStream(8 * 1024)
         val buffer = ByteArray(4 * 1024)
-        while (output.size() < maxBytes) {
-            val count = input.read(buffer, 0, minOf(buffer.size, maxBytes - output.size()))
+        while (output.size() < MAX_TRACE_BYTES) {
+            val count = input.read(buffer, 0, minOf(buffer.size, MAX_TRACE_BYTES - output.size()))
             if (count <= 0) break
             output.write(buffer, 0, count)
         }

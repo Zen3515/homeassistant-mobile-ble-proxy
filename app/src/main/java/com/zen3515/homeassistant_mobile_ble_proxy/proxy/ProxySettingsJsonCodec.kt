@@ -26,9 +26,10 @@ object ProxySettingsJsonCodec {
         if (!root.has("schemaVersion")) {
             throw IllegalArgumentException("Config JSON must contain schemaVersion and settings.")
         }
-        val schemaVersion = readRequiredInt(
+        val schemaVersion = readOptionalInt(
             json = root,
             fieldName = "schemaVersion",
+            defaultValue = SCHEMA_VERSION,
             validRange = 1..Int.MAX_VALUE,
         )
         require(schemaVersion == SCHEMA_VERSION) {
@@ -125,11 +126,7 @@ object ProxySettingsJsonCodec {
                 fieldName = "autoStartOnBoot",
                 defaultValue = defaults.autoStartOnBoot,
             ),
-            scannerMode = readOptionalEnum(
-                json = json,
-                fieldName = "scannerMode",
-                defaultValue = defaults.scannerMode,
-            ),
+            scannerMode = readScannerMode(json, defaults.scannerMode),
             advertisementFlushIntervalMs = readOptionalInt(
                 json = json,
                 fieldName = "advertisementFlushIntervalMs",
@@ -389,22 +386,6 @@ object ProxySettingsJsonCodec {
             ?: throw IllegalArgumentException("$fieldName must be a string.")
     }
 
-    private fun readRequiredInt(
-        json: JSONObject,
-        fieldName: String,
-        validRange: IntRange,
-    ): Int {
-        if (!json.has(fieldName)) {
-            throw IllegalArgumentException("$fieldName must be an integer in $validRange.")
-        }
-        return readOptionalInt(
-            json = json,
-            fieldName = fieldName,
-            defaultValue = validRange.first,
-            validRange = validRange,
-        )
-    }
-
     private fun readOptionalInt(
         json: JSONObject,
         fieldName: String,
@@ -414,8 +395,7 @@ object ProxySettingsJsonCodec {
         if (!json.has(fieldName)) {
             return defaultValue
         }
-        val value = json.get(fieldName)
-        val intValue = when (value) {
+        val intValue = when (val value = json.get(fieldName)) {
             is Int -> value
             is Long -> value.toIntOrNull(fieldName)
             is Number -> {
@@ -453,28 +433,16 @@ object ProxySettingsJsonCodec {
             ?: throw IllegalArgumentException("$fieldName must be a boolean.")
     }
 
-    private inline fun <reified T : Enum<T>> readOptionalEnum(
-        json: JSONObject,
-        fieldName: String,
-        defaultValue: T,
-    ): T {
-        val rawValue = readOptionalString(
-            json = json,
-            fieldName = fieldName,
-            defaultValue = defaultValue.name,
-        )
-        return enumValues<T>().firstOrNull { it.name == rawValue }
+    private fun readScannerMode(json: JSONObject, defaultValue: ScannerMode): ScannerMode {
+        val rawValue = readOptionalString(json, "scannerMode", defaultValue.name)
+        return ScannerMode.entries.firstOrNull { it.name == rawValue }
             ?: throw IllegalArgumentException(
-                "$fieldName must be one of: ${enumValues<T>().joinToString { it.name }}.",
+                "scannerMode must be one of: ${ScannerMode.entries.joinToString { it.name }}.",
             )
     }
 
-    private fun isRegexPatternValid(pattern: String): Boolean {
-        if (pattern.isBlank()) {
-            return true
-        }
-        return runCatching { Regex(pattern) }.isSuccess
-    }
+    private fun isRegexPatternValid(pattern: String): Boolean =
+        pattern.isBlank() || runCatching { Regex(pattern) }.isSuccess
 
     private fun validateNoiseKey(value: String) {
         if (value.isBlank()) {

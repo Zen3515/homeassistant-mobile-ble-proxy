@@ -1,7 +1,8 @@
 package com.zen3515.homeassistant_mobile_ble_proxy.proxy
 
-import android.app.NotificationChannel
+import android.app.Activity
 import android.app.KeyguardManager
+import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
@@ -13,11 +14,16 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.ResultReceiver
+import androidx.core.content.getSystemService
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import com.zen3515.homeassistant_mobile_ble_proxy.MainActivity
 import com.zen3515.homeassistant_mobile_ble_proxy.R
-import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -68,7 +74,7 @@ class BleProxyForegroundService : Service() {
                 val stopGeneration = lifecycleCoordinator.requestStop()
                 cancelStartup()
                 stopProxy()
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 lifecycleCoordinator.markStopped(stopGeneration)
                 stopSelfResult(startId)
                 CrashDiagnostics.recordLifecycle("service stop-command complete startId=$startId")
@@ -76,22 +82,34 @@ class BleProxyForegroundService : Service() {
             }
 
             ProxyServiceController.ACTION_START, null -> {
+                val tileStartResult = intent?.let {
+                    IntentCompat.getParcelableExtra(it, ProxyServiceController.EXTRA_TILE_START_RESULT, ResultReceiver::class.java)
+                }
                 logRuntime("Start requested")
                 val token = lifecycleCoordinator.requestStart(startId)
                 if (token == null) {
                     CrashDiagnostics.recordLifecycle("service startup ignored startId=$startId")
                     logRuntime("Start ignored (already starting or running)")
+                    if (tileStartResult != null) {
+                        // A concurrent boot start may have fallen back to connectedDevice-only.
+                        val needsLocation = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                            (foregroundServiceType and ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION) == 0
+                        val ready = !needsLocation || promoteToForeground(startId, requireScanLocation = true)
+                        tileStartResult.send(if (ready) Activity.RESULT_OK else Activity.RESULT_CANCELED, null)
+                    }
                     return START_STICKY
                 }
 
-                if (!promoteToForeground(startId)) {
+                if (!promoteToForeground(startId, requireScanLocation = tileStartResult != null)) {
                     lifecycleCoordinator.markStartFailed(token)
                     started = false
                     stopSelfResult(startId)
+                    tileStartResult?.send(Activity.RESULT_CANCELED, null)
                     return START_NOT_STICKY
                 }
 
                 started = true
+                tileStartResult?.send(Activity.RESULT_OK, null)
                 startupJob = scope.launch { startProxy(token) }
                 return START_STICKY
             }
@@ -111,7 +129,7 @@ class BleProxyForegroundService : Service() {
         super.onDestroy()
     }
 
-    private fun promoteToForeground(startId: Int): Boolean {
+    private fun promoteToForeground(startId: Int, requireScanLocation: Boolean): Boolean {
         return runCatching {
             ensureNotificationChannel()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -120,6 +138,7 @@ class BleProxyForegroundService : Service() {
                     this,
                     android.Manifest.permission.ACCESS_FINE_LOCATION,
                 ) == PackageManager.PERMISSION_GRANTED
+                check(!requireScanLocation || hasFineLocationPermission) { "Precise location is required for BLE scanning" }
                 val locationType = if (hasFineLocationPermission) {
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
                 } else {
@@ -133,6 +152,8 @@ class BleProxyForegroundService : Service() {
                         preferredType,
                     )
                 }.getOrElse { preferredError ->
+                    // A successful tile start must retain access to BLE advertisements after the UI closes.
+                    if (requireScanLocation) throw preferredError
                     logRuntime(
                         "Foreground type $preferredType failed (${preferredError.message}); " +
                             "falling back to connectedDevice only",
@@ -181,7 +202,7 @@ class BleProxyForegroundService : Service() {
             currentSettings = settingsRepository.settings.first()
             ProxyRuntimeState.setLogcatMirroringEnabled(currentSettings.bleAdvProxyEnabled)
             logRuntime("Initializing proxy runtime")
-            coroutineContext.ensureActive()
+            currentCoroutineContext().ensureActive()
             if (!lifecycleCoordinator.isCurrent(token)) {
                 return
             }
@@ -285,7 +306,6 @@ class BleProxyForegroundService : Service() {
                 return
             }
             ProxyRuntimeState.setServiceRunning(true, port)
-            BleProxyTileService.onServiceRunningChanged(applicationContext, true)
             logRuntime("Proxy listening on 0.0.0.0:$port (mac=$macAddress)")
             startSettingsSync()
             startScannerHealthWatchdog()
@@ -311,7 +331,7 @@ class BleProxyForegroundService : Service() {
             ProxyRuntimeState.setError("Failed to start proxy: $detail")
             logRuntime("Failed to start proxy: $detail")
             stopProxy()
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             cleanupStartId?.let(::stopSelfResult)
         } finally {
             if (lifecycleCoordinator.isCurrent(token)) {
@@ -351,7 +371,6 @@ class BleProxyForegroundService : Service() {
 
         started = false
         ProxyRuntimeState.setServiceRunning(false)
-        BleProxyTileService.onServiceRunningChanged(applicationContext, false)
         ProxyRuntimeState.setScannerState(RuntimeScannerState.IDLE)
         ProxyRuntimeState.setDesiredScanProfile(null)
         ProxyRuntimeState.setActiveScanProfile(null)
@@ -367,7 +386,7 @@ class BleProxyForegroundService : Service() {
         val checkIntervalMs = currentSettings.scannerHealthCheckIntervalMs.toLong()
         scannerHealthJob = scope.launch {
             while (isActive && started) {
-                delay(checkIntervalMs)
+                delay(checkIntervalMs.milliseconds)
                 val restarted = runCatching {
                     apiServer?.recoverScannerIfStalled(SCANNER_STALL_TIMEOUT_MS) ?: false
                 }.getOrElse { error ->
@@ -421,7 +440,7 @@ class BleProxyForegroundService : Service() {
     }
 
     private fun acquireWakeLockIfNeeded() {
-        val manager = getSystemService(PowerManager::class.java) ?: run {
+        val manager = getSystemService<PowerManager>() ?: run {
             logRuntime("WakeLock unavailable: PowerManager is null")
             return
         }
@@ -444,7 +463,7 @@ class BleProxyForegroundService : Service() {
         wakeLockRenewalJob?.cancel()
         wakeLockRenewalJob = scope.launch {
             while (isActive && started) {
-                delay(WAKE_LOCK_RENEWAL_INTERVAL_MS)
+                delay(WAKE_LOCK_RENEWAL_INTERVAL_MS.milliseconds)
                 val lock = wakeLock ?: continue
                 if (!lock.isHeld) {
                     acquireWakeLockIfNeeded()
@@ -497,20 +516,18 @@ class BleProxyForegroundService : Service() {
     }
 
     private fun isBatteryOptimizationIgnored(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
-            return true
-        }
-        val powerManager = getSystemService(PowerManager::class.java) ?: return false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        val powerManager = getSystemService<PowerManager>() ?: return false
         return powerManager.isIgnoringBatteryOptimizations(packageName)
     }
 
     private fun isScreenInteractive(): Boolean {
-        val powerManager = getSystemService(PowerManager::class.java) ?: return true
+        val powerManager = getSystemService<PowerManager>() ?: return true
         return powerManager.isInteractive
     }
 
     private fun isKeyguardLocked(): Boolean {
-        val keyguardManager = getSystemService(KeyguardManager::class.java) ?: return false
+        val keyguardManager = getSystemService<KeyguardManager>() ?: return false
         return keyguardManager.isKeyguardLocked
     }
 
@@ -634,7 +651,7 @@ class BleProxyForegroundService : Service() {
             return
         }
 
-        val manager = getSystemService(NotificationManager::class.java)
+        val manager = getSystemService<NotificationManager>() ?: return
         val channel = NotificationChannel(
             NOTIFICATION_CHANNEL_ID,
             getString(R.string.proxy_notification_channel_name),
@@ -654,7 +671,7 @@ class BleProxyForegroundService : Service() {
         ) {
             return
         }
-        val manager = getSystemService(NotificationManager::class.java)
+        val manager = getSystemService<NotificationManager>() ?: return
         manager.notify(NOTIFICATION_ID, buildNotification(status))
     }
 

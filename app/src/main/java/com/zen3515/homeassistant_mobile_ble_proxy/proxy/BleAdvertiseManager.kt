@@ -10,10 +10,12 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.ParcelUuid
+import androidx.core.content.getSystemService
 import androidx.core.content.ContextCompat
 import java.util.ArrayDeque
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -30,10 +32,9 @@ import kotlinx.coroutines.withTimeoutOrNull
  *
  * Android's public BLE advertiser API has no "raw bytes" mode: [AdvertiseData] is always
  * (re)serialized by the platform from structured fields, and the platform unconditionally
- * prepends its own Flags AD structure. Raw payloads are decomposed into AD structures and
- * replayed through the closest matching structured field (manufacturer data / service data /
- * service UUIDs), which is byte-compatible for the Manufacturer-Specific-Data-framed payloads
- * ble_adv devices use, but is not guaranteed to be a byte-for-byte reproduction of the input.
+ * prepends its own Flags AD structure. We map each AD structure to manufacturer data,
+ * service data or service UUIDs according to its type. Manufacturer-specific data from
+ * ble_adv devices retains its bytes. Other frames can differ from the original payload.
  */
 internal class BleAdvertiseManager(
     private val context: Context,
@@ -48,7 +49,7 @@ internal class BleAdvertiseManager(
     private val onResumeScanning: (BluetoothScanPauseToken) -> Boolean = { false },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val bluetoothManager: BluetoothManager? = context.getSystemService(BluetoothManager::class.java)
+    private val bluetoothManager: BluetoothManager? = context.getSystemService<BluetoothManager>()
 
     private val queueLock = Any()
     private val queue = ArrayDeque<RawAdvPacket>()
@@ -57,7 +58,7 @@ internal class BleAdvertiseManager(
     @Volatile
     private var shutdown = false
 
-    data class RawAdvPacket(val payload: ByteArray, val durationMs: Int)
+    private class RawAdvPacket(val payload: ByteArray, val durationMs: Int)
 
     fun enqueue(rawHex: String, durationMs: Float, repeat: Int) {
         if (shutdown) return
@@ -126,7 +127,7 @@ internal class BleAdvertiseManager(
                     if (scanPauseToken?.wasRunning == true) {
                         onLog("Paused BLE scan for advertising burst")
                         // Give the controller a moment to actually tear the scan down.
-                        delay(SCAN_TEARDOWN_SETTLE_MS)
+                        delay(SCAN_TEARDOWN_SETTLE_MS.milliseconds)
                     }
                 }
                 sendPacketAndWait(packet)
@@ -184,9 +185,9 @@ internal class BleAdvertiseManager(
                     "Advertising raw adv for ${packet.durationMs}ms " +
                         "($framing): ${formatHex(packet.payload)}",
                 )
-                delay(packet.durationMs.toLong())
+                delay(packet.durationMs.milliseconds)
             } finally {
-                // A cancelled pump must never leave Android advertising indefinitely.
+                // A canceled pump must never leave Android advertising indefinitely.
                 stopAdvertisingQuietly()
             }
         }
@@ -197,7 +198,7 @@ internal class BleAdvertiseManager(
         settings: AdvertiseSettings,
         data: AdvertiseData,
     ): Boolean {
-        val started = withTimeoutOrNull(ADVERTISE_START_TIMEOUT_MS) {
+        val started = withTimeoutOrNull(ADVERTISE_START_TIMEOUT_MS.milliseconds) {
             suspendCancellableCoroutine { continuation ->
                 val cancelled = AtomicBoolean(false)
                 val callbackCompleted = AtomicBoolean(false)
@@ -269,8 +270,13 @@ internal class BleAdvertiseManager(
             }
         }
         if (!hasAdvertisePermission()) return
-        runCatching { advertiser.stopAdvertising(callback) }
-            .onFailure { onError("stopAdvertising threw: ${it.message}") }
+        try {
+            advertiser.stopAdvertising(callback)
+        } catch (error: SecurityException) {
+            onError("Permission denied while stopping advertising: ${error.message}")
+        } catch (error: RuntimeException) {
+            onError("stopAdvertising threw: ${error.message}")
+        }
     }
 
     private fun leAdvertiser(): BluetoothLeAdvertiser? {
@@ -279,19 +285,12 @@ internal class BleAdvertiseManager(
         return adapter.bluetoothLeAdvertiser
     }
 
-    private fun hasAdvertisePermission(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
-        return ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.BLUETOOTH_ADVERTISE,
-        ) == PackageManager.PERMISSION_GRANTED
-    }
+    private fun hasAdvertisePermission(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_ADVERTISE) ==
+            PackageManager.PERMISSION_GRANTED
 
     companion object {
-        // Android cannot advertise faster than one event per 100ms, so a window shorter than a
-        // few hundred ms risks transmitting nothing. ~3-4 advertising events per command.
-        /** ADVERTISE_MODE_LOW_LATENCY, the fastest interval Android exposes. */
-        private const val ADVERTISE_INTERVAL_MS = 100
         private const val SCAN_TEARDOWN_SETTLE_MS = 120L
         private const val ADVERTISE_START_TIMEOUT_MS = 5_000L
 
@@ -342,8 +341,8 @@ internal class BleAdvertiseManager(
          *                                                --
          *                                                31  exactly
          *
-         * Android serialises each 16-bit UUID little-endian, so pairing bytes as
-         * (hi = raw[i+1], lo = raw[i]) puts the original byte order back on air.
+         * Android serializes each 16-bit UUID little-endian, so pairing bytes as
+         * `(hi = raw[i+1], lo = raw[i])` puts the original byte order back on air.
          *
          * Returns null when the payload cannot be expressed this way, leaving the caller to fall
          * back to non-connectable manufacturer-data framing.

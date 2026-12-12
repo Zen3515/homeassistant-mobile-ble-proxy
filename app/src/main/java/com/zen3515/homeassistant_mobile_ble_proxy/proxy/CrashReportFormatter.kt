@@ -46,7 +46,7 @@ internal object CrashReportFormatter {
         "(?i)(?<![0-9a-f:])(?:[0-9a-f]{1,4}:){4,7}[0-9a-f]{1,4}(?![0-9a-f:])",
     )
     private val secretAssignmentPattern = Regex(
-        "(?i)\\b(key|token|password|secret|psk)\\b[\\\"']?\\s*[:=]\\s*[\\\"']?[^\\\"'\\s,;}]+[\\\"']?",
+        """(?i)\b(key|token|password|secret|psk)\b["']?\s*[:=]\s*["']?[^"'\s,;}]+["']?""",
     )
     private val base64SecretPattern = Regex(
         "(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{42,44}={0,2}(?![A-Za-z0-9+/=])",
@@ -69,7 +69,7 @@ internal object CrashReportFormatter {
             }
         }.getOrElse {
             "${throwable.javaClass.name}: stack trace unavailable"
-        }.let { truncateSection(it, MAX_STACK_CHARS) }
+        }.let(::truncateStackTrace)
 
         return boundedAndSanitized(
             buildString {
@@ -116,7 +116,7 @@ internal object CrashReportFormatter {
                     appendLine()
                     appendLine("System trace")
                     appendLine("------------")
-                    appendLine(truncateSection(trace, MAX_STACK_CHARS))
+                    appendLine(truncateStackTrace(trace))
                 }
             },
         )
@@ -205,13 +205,19 @@ internal object CrashReportFormatter {
         return sanitized.take(MAX_REPORT_CHARS - TRUNCATED_MARKER.length) + TRUNCATED_MARKER
     }
 
-    private fun truncateSection(text: String, maxChars: Int): String {
-        if (text.length <= maxChars) return text
-        return text.take(maxChars - SECTION_TRUNCATED_MARKER.length) + SECTION_TRUNCATED_MARKER
+    private fun truncateStackTrace(text: String): String {
+        if (text.length <= MAX_STACK_CHARS) return text
+        return text.take(MAX_STACK_CHARS - SECTION_TRUNCATED_MARKER.length) + SECTION_TRUNCATED_MARKER
     }
 
     private fun formatTimestamp(timestampMs: Long): String {
-        return SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.US).format(Date(timestampMs))
+        // Android 6 and earlier only support the numeric offset without a colon.
+        val formatted = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSZ", Locale.US).format(Date(timestampMs))
+        return if (formatted.endsWith("+0000")) {
+            formatted.dropLast(5) + "Z"
+        } else {
+            formatted.dropLast(2) + ":" + formatted.takeLast(2)
+        }
     }
 
     private const val MINIMAL_STACK_FRAMES = 32
