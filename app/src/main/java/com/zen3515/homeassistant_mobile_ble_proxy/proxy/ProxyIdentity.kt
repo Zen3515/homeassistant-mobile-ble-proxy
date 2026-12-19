@@ -62,6 +62,10 @@ object ProxyIdentity {
             .joinToString(":")
     }
 
+    /** A random static Bluetooth address has its top two bits set: C0:… to FF:…. */
+    fun isRandomStaticAddress(macAddress: String): Boolean =
+        (macAddress.substring(0, 2).toInt(16) and 0xC0) == 0xC0
+
     fun macToLong(macAddress: String): Long {
         val clean = macAddress.replace(":", "").replace("-", "")
         if (clean.length != 12) {
