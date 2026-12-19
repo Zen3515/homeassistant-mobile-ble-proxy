@@ -6,6 +6,13 @@ import org.junit.Test
 
 class GattConnectionReadyGateTest {
     @Test
+    fun onlyLegacyConnectionsLeaveTheCccdWriteToTheProxy() {
+        assertFalse(GattServiceCachePolicy.LEGACY.clientWritesCccd)
+        assertTrue(GattServiceCachePolicy.PREFER_PLATFORM_CACHE.clientWritesCccd)
+        assertTrue(GattServiceCachePolicy.FORCE_DISCOVERY.clientWritesCccd)
+    }
+
+    @Test
     fun legacyConnectionCanRequestServicesAfterLinkUp() {
         val gate = GattConnectionReadyGate(GattServiceCachePolicy.LEGACY)
 

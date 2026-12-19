@@ -7,6 +7,10 @@ internal enum class GattServiceCachePolicy(val logLabel: String) {
 
     val allowsPlatformCache: Boolean
         get() = this != FORCE_DISCOVERY
+
+    /** On v3 connections the client writes the CCCD itself after a notify request, as with ESPHome proxies. */
+    val clientWritesCccd: Boolean
+        get() = this != LEGACY
 }
 
 /**
