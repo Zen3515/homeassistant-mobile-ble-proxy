@@ -15,6 +15,7 @@ class ConnectScanPauseTest {
                 .also { scanRunning = false }
         },
         resumeScanning = { resumed += it; true },
+        onLog = {},
     )
 
     @Test
