@@ -68,8 +68,8 @@ class BluetoothScanEngine(
     private val adapter: BluetoothAdapter?
         get() = bluetoothManager?.adapter
 
-    // The last seen device for each of the 1024 most recent addresses. It keeps the address type
-    // (public or random); getRemoteDevice() always makes a public one.
+    // The last seen device for each of the 1024 most recent addresses. Connecting to it keeps its
+    // address type (public or random); getRemoteDevice() always makes a public one.
     private val lastSeenDevices = object : LinkedHashMap<String, BluetoothDevice>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, BluetoothDevice>) =
             size > MAX_LAST_SEEN_DEVICES

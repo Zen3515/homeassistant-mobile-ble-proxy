@@ -1,46 +1,37 @@
 package com.zen3515.homeassistant_mobile_ble_proxy.proxy
 
-import com.zen3515.homeassistant_mobile_ble_proxy.proxy.GattConnectRetryPolicy.Retry
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GattConnectRetryPolicyTest {
     private val device = 0xC55C1B2523C3L
 
     @Test
-    fun `status 133 while connecting is retried twice, the last time with autoConnect`() {
-        val policy = GattConnectRetryPolicy(maxRetries = 2)
+    fun `status 133 while connecting is tried once more, then the failure is final`() {
+        val policy = GattConnectRetryPolicy()
 
-        assertEquals(Retry(attempt = 1, autoConnect = false), policy.onDisconnected(device, 133, wasConnecting = true))
-        assertEquals(Retry(attempt = 2, autoConnect = true), policy.onDisconnected(device, 133, wasConnecting = true))
-        assertNull(policy.onDisconnected(device, 133, wasConnecting = true))
+        assertTrue(policy.onDisconnected(device, 133, wasConnecting = true))
+        assertFalse(policy.onDisconnected(device, 133, wasConnecting = true))
     }
 
     @Test
-    fun `the next connect request after giving up gets its retries again`() {
-        val policy = GattConnectRetryPolicy(maxRetries = 2)
-        repeat(3) { policy.onDisconnected(device, 133, wasConnecting = true) }
-
-        assertEquals(Retry(attempt = 1, autoConnect = false), policy.onDisconnected(device, 133, wasConnecting = true))
-    }
-
-    @Test
-    fun `a connection that succeeds starts the count again`() {
-        val policy = GattConnectRetryPolicy(maxRetries = 2)
+    fun `the next connect request gets its retry again, after a success or after giving up`() {
+        val policy = GattConnectRetryPolicy()
         policy.onDisconnected(device, 133, wasConnecting = true)
-
         policy.onConnected(device)
+        assertTrue(policy.onDisconnected(device, 133, wasConnecting = true))
 
-        assertEquals(Retry(attempt = 1, autoConnect = false), policy.onDisconnected(device, 133, wasConnecting = true))
+        policy.onDisconnected(device, 133, wasConnecting = true)
+        assertTrue(policy.onDisconnected(device, 133, wasConnecting = true))
     }
 
     @Test
     fun `other failures, and a 133 after the link was up, are not retried`() {
-        val policy = GattConnectRetryPolicy(maxRetries = 2)
+        val policy = GattConnectRetryPolicy()
 
-        assertNull(policy.onDisconnected(device, 147, wasConnecting = true))
-        assertNull(policy.onDisconnected(device, 19, wasConnecting = true))
-        assertNull(policy.onDisconnected(device, 133, wasConnecting = false))
+        assertFalse(policy.onDisconnected(device, 147, wasConnecting = true))
+        assertFalse(policy.onDisconnected(device, 19, wasConnecting = true))
+        assertFalse(policy.onDisconnected(device, 133, wasConnecting = false))
     }
 }

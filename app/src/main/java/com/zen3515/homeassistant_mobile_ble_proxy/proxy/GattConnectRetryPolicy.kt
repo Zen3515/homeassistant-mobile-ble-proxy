@@ -1,29 +1,24 @@
 package com.zen3515.homeassistant_mobile_ble_proxy.proxy
 
 /**
- * Android often fails a first connection with status 133. A connection that fails with 133 while
- * connecting is tried again up to [maxRetries] times. The last try uses autoConnect, which waits
- * for the device to advertise.
+ * Android often fails a first connection with status 133, and the second try usually works.
+ * A connection that fails with 133 while connecting is tried once more.
  */
-internal class GattConnectRetryPolicy(private val maxRetries: Int) {
-    data class Retry(val attempt: Int, val autoConnect: Boolean)
+internal class GattConnectRetryPolicy {
+    private val retriedAddresses = mutableSetOf<Long>()
 
-    private val retriesByAddress = mutableMapOf<Long, Int>()
-
-    /** Returns the retry to make, or null when the failure is final. */
-    fun onDisconnected(address: Long, status: Int, wasConnecting: Boolean): Retry? {
-        val retries = retriesByAddress[address] ?: 0
-        if (status != GATT_ERROR || !wasConnecting || retries >= maxRetries) {
-            retriesByAddress.remove(address)
-            return null
+    /** Returns true when the connection should be tried once more. */
+    fun onDisconnected(address: Long, status: Int, wasConnecting: Boolean): Boolean {
+        if (status == GATT_ERROR && wasConnecting && address !in retriedAddresses) {
+            retriedAddresses += address
+            return true
         }
-        val attempt = retries + 1
-        retriesByAddress[address] = attempt
-        return Retry(attempt = attempt, autoConnect = attempt == maxRetries)
+        retriedAddresses -= address
+        return false
     }
 
     fun onConnected(address: Long) {
-        retriesByAddress.remove(address)
+        retriedAddresses -= address
     }
 
     private companion object {

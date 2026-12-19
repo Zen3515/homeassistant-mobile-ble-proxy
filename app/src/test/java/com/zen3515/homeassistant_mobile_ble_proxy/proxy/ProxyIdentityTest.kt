@@ -1,9 +1,7 @@
 package com.zen3515.homeassistant_mobile_ble_proxy.proxy
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ProxyIdentityTest {
@@ -25,14 +23,6 @@ class ProxyIdentityTest {
     @Test
     fun `macToLong converts canonical mac`() {
         assertEquals(0xAABBCCDDEEFFL, ProxyIdentity.macToLong("AA:BB:CC:DD:EE:FF"))
-    }
-
-    @Test
-    fun `isRandomStaticAddress is true only when the top two bits are 11`() {
-        assertTrue(ProxyIdentity.isRandomStaticAddress("C5:5C:1B:25:23:C3"))
-        assertTrue(ProxyIdentity.isRandomStaticAddress("FF:00:00:00:00:00"))
-        assertFalse(ProxyIdentity.isRandomStaticAddress("BF:FF:FF:FF:FF:FF"))
-        assertFalse(ProxyIdentity.isRandomStaticAddress("7A:11:22:33:44:55"))
     }
 
     @Test

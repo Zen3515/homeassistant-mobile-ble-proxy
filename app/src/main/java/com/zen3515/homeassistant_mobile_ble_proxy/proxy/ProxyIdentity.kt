@@ -62,13 +62,6 @@ object ProxyIdentity {
             .joinToString(":")
     }
 
-    /**
-     * True when the top two bits are 11 (C0:… to FF:…), as in every random static address.
-     * A public address can start the same way, so a device seen in a scan is the better source.
-     */
-    fun isRandomStaticAddress(macAddress: String): Boolean =
-        (macAddress.substring(0, 2).toInt(16) and 0xC0) == 0xC0
-
     fun macToLong(macAddress: String): Long {
         val clean = macAddress.replace(":", "").replace("-", "")
         if (clean.length != 12) {
