@@ -1,8 +1,9 @@
 package com.zen3515.homeassistant_mobile_ble_proxy.proxy
 
 /**
- * Android often fails a first connection with status 133. Such a connect is tried again, and the
- * last try uses autoConnect, which waits for the device to advertise.
+ * Android often fails a first connection with status 133. A connection that fails with 133 while
+ * connecting is tried again up to [maxRetries] times. The last try uses autoConnect, which waits
+ * for the device to advertise.
  */
 internal class GattConnectRetryPolicy(private val maxRetries: Int) {
     data class Retry(val attempt: Int, val autoConnect: Boolean)
