@@ -2,6 +2,7 @@ package com.zen3515.homeassistant_mobile_ble_proxy.proxy
 
 import android.Manifest
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
@@ -67,6 +68,13 @@ class BluetoothScanEngine(
     private val adapter: BluetoothAdapter?
         get() = bluetoothManager?.adapter
 
+    // The last device seen per address. Unlike getRemoteDevice(), it keeps the address type, so a device with a
+    // random address can be connected to.
+    private val lastSeenDevices = object : LinkedHashMap<String, BluetoothDevice>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, BluetoothDevice>) =
+            size > MAX_LAST_SEEN_DEVICES
+    }
+
     private val retryLock = Any()
     private val managedTargetDevicesLock = Any()
 
@@ -123,7 +131,9 @@ class BluetoothScanEngine(
     private fun handleScanResult(result: ScanResult) {
         if (shutdown) return
         runCatching {
-            val mac = result.device?.address ?: return
+            val device = result.device ?: return
+            val mac = device.address
+            synchronized(lastSeenDevices) { lastSeenDevices[mac] = device }
             val rawPayload = result.scanRecord?.bytes ?: ByteArray(0)
             val payload = sanitizeAdvertisementPayload(rawPayload) ?: return
             onAdvertisement(
@@ -139,6 +149,8 @@ class BluetoothScanEngine(
             onError("Failed to process BLE scan result: ${it.message}")
         }
     }
+
+    fun lastSeenDevice(macAddress: String): BluetoothDevice? = synchronized(lastSeenDevices) { lastSeenDevices[macAddress] }
 
     @Synchronized
     fun setMode(mode: ScannerMode) {
@@ -501,6 +513,8 @@ class BluetoothScanEngine(
     }
 
     companion object {
+        private const val MAX_LAST_SEEN_DEVICES = 1024
+
         fun platformEligibleTargetCount(targets: List<ManagedTargetDevice>): Int {
             return targets
                 .asSequence()
