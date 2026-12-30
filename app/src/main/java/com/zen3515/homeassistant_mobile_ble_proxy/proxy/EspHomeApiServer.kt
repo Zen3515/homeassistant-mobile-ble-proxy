@@ -71,13 +71,8 @@ class EspHomeApiServer(
                 context = context,
                 onError = onError,
                 onLog = { message -> log("ble_adv: $message") },
-                onPauseScanning = { scannerEngine.pauseForAdvertising() },
-                onResumeScanning = { pauseToken ->
-                    val hasSubscribers = synchronized(clientsLock) {
-                        clients.any { it.subscribedAdvertisements }
-                    }
-                    !closed.get() && hasSubscribers && scannerEngine.resumeAfterAdvertising(pauseToken)
-                },
+                onPauseScanning = scannerEngine::pauseScanning,
+                onResumeScanning = ::resumeScanning,
             ),
             receiver = BleAdvProxyManager(
                 onLog = { message -> log("ble_adv: $message") },
@@ -88,6 +83,9 @@ class EspHomeApiServer(
     private val gattManager = BluetoothGattProxyManager(
         context = context,
         maxConnections = MAX_CONNECTION_SLOTS,
+        lastSeenDevice = scannerEngine::lastSeenDevice,
+        onPauseScanning = scannerEngine::pauseScanning,
+        onResumeScanning = ::resumeScanning,
         onEvent = { event ->
             scope.launch {
                 handleGattEvent(event)
@@ -720,6 +718,12 @@ class EspHomeApiServer(
 
             else -> log("Unknown ExecuteServiceRequest key=${request.key}")
         }
+    }
+
+    /** Restarts a paused scan, unless the server is closed or no client wants advertisements. */
+    private fun resumeScanning(pauseToken: BluetoothScanPauseToken): Boolean {
+        val hasSubscribers = synchronized(clientsLock) { clients.any { it.subscribedAdvertisements } }
+        return scannerEngine.releasePause(pauseToken, !closed.get() && hasSubscribers)
     }
 
     /**

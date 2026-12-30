@@ -44,6 +44,24 @@ The final, working solution requires the proxy to act passively regarding Servic
     2. If true, it calls `device.createBond()`. This naturally spawns the Android OS PIN/Pairing dialog while pausing standard GATT traffic, securing the link gracefully.
     3. If false (already bonded), it cleanly returns and *does nothing*. 
 
+## Matter commissioning and connection retries
+
+Some Android phones fail to establish a link while scanning. Use the device from the
+latest scan when available to preserve its address type. After pausing a running scan,
+wait 500 ms before connecting. Retry status 133 once after one second only if the
+link was still connecting.
+
+Both delays reserve a connection slot. A disconnect cancels the reservation for that
+address, and proxy shutdown cancels all of them. Keep scanning paused across retries
+and overlapping attempts. On link-up, request the MTU before releasing the scan pause.
+Advertising may still hold a separate pause.
+
+Register notifications locally with Android for every connection. For both v3 modes,
+acknowledge registration immediately so the client can write the Client Characteristic
+Configuration Descriptor (CCCD) once. A second write can cause a Matter device to
+disconnect. For legacy connections the proxy writes the CCCD and acknowledges the
+request after Android confirms the write.
+
 ## Guidelines for Future Contributors
 1. **Use the serialized GATT queue for service discovery.** Run discovery during v3 connection setup when a fresh table is required or Android has no local table. Use the same queue for explicit services requests and post-bond refreshes.
 2. **Never artificially delay the MTU Request if the connection state is marked as connected.**
