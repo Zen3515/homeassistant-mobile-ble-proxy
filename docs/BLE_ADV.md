@@ -77,10 +77,10 @@ least one client has subscribed to Home Assistant services.
 - **Coalescing**: if the same payload is re-enqueued while already queued (Home Assistant tends to
   resend commands back-to-back), the pending window is extended instead of restarting the
   advertising cycle.
-- **Scan/advertise mutual exclusion**: BLE scanning is paused for the duration of a send burst
-  (`pauseForAdvertising` / `resumeAfterAdvertising`), because a
-  continuously running scan competes with advertising for radio time and can starve outgoing
-  packets on shared antennas.
+- **Radio sharing.** A send burst calls `pauseScanning` so that incoming scans do not
+  starve outgoing packets on shared antennas. The burst and GATT connection setup each
+  hold their own pause. The last `releasePause` restarts scanning with the current mode
+  and lock-screen profile if clients still want advertisements.
 - **Window sizing**: Android's advertising interval floor is 100ms
   (`ADVERTISE_MODE_LOW_LATENCY`), so the ESP32's literal per-repeat timing doesn't translate
   directly. Instead, the manager advertises once across a single window sized from

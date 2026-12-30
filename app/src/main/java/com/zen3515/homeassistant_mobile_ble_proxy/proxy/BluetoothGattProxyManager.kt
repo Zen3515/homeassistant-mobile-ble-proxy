@@ -219,6 +219,9 @@ class BluetoothGattProxyManager internal constructor(
         get() = bluetoothManager?.adapter
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile
+    private var stopped = false
+    private val pendingConnects = PendingGattConnects(mainHandler::postDelayed, mainHandler::removeCallbacks)
     private val connectRetries = GattConnectRetryPolicy()
     private val scanPause = ConnectScanPause(onPauseScanning, onResumeScanning, onLog = ::logInfo)
     private val connections = linkedMapOf<Long, Connection>()
@@ -292,6 +295,7 @@ class BluetoothGattProxyManager internal constructor(
 
     fun handleDeviceRequest(request: EspHomeProtoCodec.DeviceRequest) {
         runOnMain {
+            if (stopped) return@runOnMain
             when (request.requestType) {
                 EspHomeProtoCodec.BluetoothDeviceRequestType.CONNECT -> connectDevice(
                     address = request.address,
@@ -634,7 +638,7 @@ class BluetoothGattProxyManager internal constructor(
             return
         }
 
-        if (pendingClearCacheSessions.containsKey(address)) {
+        if (address in pendingConnects.addresses || pendingClearCacheSessions.containsKey(address)) {
             emit(Event.DeviceClearCache(address = address, success = false, error = ERROR_BUSY))
             return
         }
@@ -710,7 +714,12 @@ class BluetoothGattProxyManager internal constructor(
     }
 
     fun stop() {
+        stopped = true
         runOnMain {
+            allocatedSnapshot.forEach(connectRetries::reset)
+            pendingConnects.cancelAll()
+            // The server is closed, so returning the token cannot restart its scanner.
+            scanPause.resumeIfNoneConnecting(anyConnecting = false)
             val existing = connections.values.toList()
             connections.clear()
             offeredHandleTables.clear()
@@ -768,7 +777,13 @@ class BluetoothGattProxyManager internal constructor(
     }
 
     private fun updateAllocatedSnapshot() {
-        allocatedSnapshot = connections.keys.toList()
+        allocatedSnapshot = connections.keys.toList() + pendingConnects.addresses
+    }
+
+    private fun publishAllocationIfChanged() {
+        val previous = allocatedSnapshot
+        updateAllocatedSnapshot()
+        if (previous != allocatedSnapshot) emitConnectionsChanged()
     }
 
     private fun ensureServiceCache(connection: Connection, requestHandle: Int): Boolean {
@@ -1124,7 +1139,23 @@ class BluetoothGattProxyManager internal constructor(
     }
 
     private fun connectDevice(address: Long, serviceCachePolicy: GattServiceCachePolicy) {
-        if (connections[address]?.state != ConnectionState.CONNECTED && scanPause.pauseBeforeConnect()) {
+        if (address in pendingConnects.addresses) return
+        val existing = connections[address]
+        if (existing != null) {
+            when (existing.state) {
+                ConnectionState.CONNECTING -> return
+                ConnectionState.CONNECTED -> {
+                    if (existing.readyGate.isReady) emitConnectionReady(existing)
+                    return
+                }
+                ConnectionState.DISCONNECTING -> closeConnection(existing, ERROR_OPERATION_FAILED)
+            }
+        }
+        if (connections.size + pendingConnects.addresses.size >= maxConnections) {
+            emit(Event.DeviceConnection(address = address, connected = false, mtu = 0, error = ERROR_NO_RESOURCES))
+            return
+        }
+        if (scanPause.pauseBeforeConnect()) {
             startConnectionLater(ConnectScanPause.PAUSE_BEFORE_CONNECT_MS, address, serviceCachePolicy)
         } else {
             startConnection(address, serviceCachePolicy)
@@ -1132,78 +1163,57 @@ class BluetoothGattProxyManager internal constructor(
     }
 
     private fun startConnectionLater(delayMs: Long, address: Long, serviceCachePolicy: GattServiceCachePolicy) {
-        mainHandler.postDelayed(
-            {
-                startConnection(address, serviceCachePolicy)
-                // When the connection could not start, nothing is connecting and the scan starts again.
-                resumeScanIfNoneConnecting()
-            },
-            delayMs,
-        )
+        val scheduled = pendingConnects.schedule(address, delayMs) {
+            startConnection(address, serviceCachePolicy)
+        }
+        if (scheduled) {
+            publishAllocationIfChanged()
+        } else {
+            emit(Event.DeviceConnection(address = address, connected = false, mtu = 0, error = ERROR_OPERATION_FAILED))
+            releasePendingConnect(address)
+        }
+    }
+
+    private fun releasePendingConnect(address: Long) {
+        connectRetries.reset(address)
+        publishAllocationIfChanged()
+        resumeScanIfNoneConnecting()
     }
 
     private fun startConnection(address: Long, serviceCachePolicy: GattServiceCachePolicy) {
+        if (stopped) return
+        fun fail(error: Int) {
+            emit(Event.DeviceConnection(address = address, connected = false, mtu = 0, error = error))
+            releasePendingConnect(address)
+        }
+
         if (!hasConnectPermission()) {
-            emit(Event.DeviceConnection(address = address, connected = false, mtu = 0, error = ERROR_PERMISSION_DENIED))
-            return
+            return fail(ERROR_PERMISSION_DENIED)
         }
 
         val localAdapter = adapter
         if (localAdapter == null || !localAdapter.isEnabled) {
-            emit(Event.DeviceConnection(address = address, connected = false, mtu = 0, error = ERROR_NOT_CONNECTED))
-            return
-        }
-
-        val existing = connections[address]
-        if (existing != null) {
-            if (existing.state == ConnectionState.CONNECTED) {
-                if (existing.readyGate.isReady) {
-                    emitConnectionReady(existing)
-                } else {
-                    logInfo(
-                        "GATT connect request for ${existing.macAddress} arrived while the service table is pending",
-                    )
-                }
-                return
-            }
-            logInfo(
-                "GATT connect request for ${existing.macAddress} arrived while state=${existing.state.name.lowercase()}; " +
-                    "closing stale connection before retry",
-            )
-            closeConnection(existing, ERROR_OPERATION_FAILED)
-        }
-
-        if (connections.size >= maxConnections) {
-            emit(Event.DeviceConnection(address = address, connected = false, mtu = 0, error = ERROR_NO_RESOURCES))
-            return
+            return fail(ERROR_NOT_CONNECTED)
         }
 
         val macAddress = ProxyIdentity.longToMac(address)
         val cacheModeLabel = serviceCachePolicy.logLabel
         val device = runCatching { lastSeenDevice(macAddress) ?: localAdapter.getRemoteDevice(macAddress) }
-            .getOrElse {
-                emit(Event.DeviceConnection(address = address, connected = false, mtu = 0, error = ERROR_INVALID_HANDLE))
-                return
-            }
+            .getOrElse { return fail(ERROR_INVALID_HANDLE) }
         logInfo("GATT connect request for $macAddress: cache_mode=$cacheModeLabel")
 
         val callback = createGattCallback(address)
         val gatt = try {
             device.connectGattCompat(callback)
         } catch (securityException: SecurityException) {
-            emit(Event.DeviceConnection(address = address, connected = false, mtu = 0, error = ERROR_PERMISSION_DENIED))
             onError("Connection permission denied for $macAddress: ${securityException.message}")
-            return
+            return fail(ERROR_PERMISSION_DENIED)
         } catch (throwable: Throwable) {
             onError("Failed to connect to $macAddress: ${throwable.message}")
-            emit(Event.DeviceConnection(address = address, connected = false, mtu = 0, error = ERROR_OPERATION_FAILED))
-            return
+            return fail(ERROR_OPERATION_FAILED)
         }
 
-        if (gatt == null) {
-            emit(Event.DeviceConnection(address = address, connected = false, mtu = 0, error = ERROR_OPERATION_FAILED))
-            return
-        }
+        if (gatt == null) return fail(ERROR_OPERATION_FAILED)
 
         connections[address] = Connection(
             address = address,
@@ -1220,11 +1230,15 @@ class BluetoothGattProxyManager internal constructor(
             lastOfferedHandleTable = offeredHandleTables[address],
         )
         scheduleConnectTimeout(connections.getValue(address))
-        updateAllocatedSnapshot()
-        emitConnectionsChanged()
+        publishAllocationIfChanged()
     }
 
     private fun disconnectDevice(address: Long) {
+        if (pendingConnects.cancel(address)) {
+            emit(Event.DeviceConnection(address = address, connected = false, mtu = 0, error = 0))
+            releasePendingConnect(address)
+            return
+        }
         val connection = connections[address]
         if (connection == null) {
             emit(Event.DeviceConnection(address = address, connected = false, mtu = 0, error = ERROR_NOT_CONNECTED))
@@ -1264,6 +1278,7 @@ class BluetoothGattProxyManager internal constructor(
             return
         }
         connections.remove(connection.address)
+        connectRetries.reset(connection.address)
         updateAllocatedSnapshot()
 
         cancelConnectionTimeouts(connection)
@@ -1505,7 +1520,9 @@ class BluetoothGattProxyManager internal constructor(
     }
 
     private fun resumeScanIfNoneConnecting() {
-        val anyConnecting = connections.values.any { it.state == ConnectionState.CONNECTING }
+        if (stopped) return
+        val anyConnecting = pendingConnects.addresses.isNotEmpty() ||
+            connections.values.any { it.state == ConnectionState.CONNECTING }
         scanPause.resumeIfNoneConnecting(anyConnecting)
     }
 
@@ -1522,7 +1539,7 @@ class BluetoothGattProxyManager internal constructor(
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                 runOnMain {
                     val connection = connections[address]
-                    if (connection == null || connection.gatt != gatt) {
+                    if (stopped || connection == null || connection.gatt != gatt) {
                         closeGattQuietly(gatt, "orphan connection callback")
                         return@runOnMain
                     }
@@ -1543,9 +1560,8 @@ class BluetoothGattProxyManager internal constructor(
                             return@runOnMain
                         }
                         cancelConnectTimeout(connection)
-                        connectRetries.onConnected(address)
+                        connectRetries.reset(address)
                         connection.state = ConnectionState.CONNECTED
-                        resumeScanIfNoneConnecting()
                         logInfo("GATT connected to ${connection.macAddress}; requesting MTU $REQUESTED_MTU")
                         if (!hasConnectPermission()) {
                             closeConnection(connection, ERROR_PERMISSION_DENIED)
@@ -1555,6 +1571,7 @@ class BluetoothGattProxyManager internal constructor(
                             beginInitialMtuNegotiation(connection)
                             emit(Event.DeviceLinkConnected(address = connection.address))
                             val mtuRequestStarted = gatt.requestMtu(REQUESTED_MTU)
+                            resumeScanIfNoneConnecting()
                             val platformServicesLoaded =
                                 connection.serviceCachePolicy == GattServiceCachePolicy.PREFER_PLATFORM_CACHE &&
                                     !connection.serviceRefreshRequired &&

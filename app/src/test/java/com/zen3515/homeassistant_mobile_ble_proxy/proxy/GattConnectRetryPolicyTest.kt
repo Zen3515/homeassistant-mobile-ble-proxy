@@ -19,7 +19,7 @@ class GattConnectRetryPolicyTest {
     fun `the next connect request gets its retry again, after a success or after giving up`() {
         val policy = GattConnectRetryPolicy()
         policy.onDisconnected(device, 133, wasConnecting = true)
-        policy.onConnected(device)
+        policy.reset(device)
         assertTrue(policy.onDisconnected(device, 133, wasConnecting = true))
 
         policy.onDisconnected(device, 133, wasConnecting = true)

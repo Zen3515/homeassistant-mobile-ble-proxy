@@ -84,8 +84,7 @@ class BluetoothScanEngine(
     @Volatile
     private var running = false
 
-    @Volatile
-    private var shouldRun = false
+    private val pauses = BluetoothScanPauses()
 
     @Volatile
     private var retryAttempt = 0
@@ -174,35 +173,19 @@ class BluetoothScanEngine(
 
     fun currentProfile(): ScanProfile = activeProfile ?: configuredProfile
 
-    /**
-     * Temporarily stops scanning for a ble_adv transmit burst and captures the complete state
-     * needed to restore the same scan session afterward.
-     */
+    /** GATT setup and advertising can overlap. Only the last release may restart scanning. */
     @Synchronized
-    internal fun pauseForAdvertising(): BluetoothScanPauseToken {
-        val token = BluetoothScanPauseToken(
-            wasRunning = running,
-            // Capture the profile actually on air. A targeted profile can fall back to broad,
-            // and resuming the configured value could otherwise change scanner behavior.
-            profile = activeProfile ?: configuredProfile,
-            mode = currentMode,
-        )
-        if (token.wasRunning) {
-            stop()
-        }
+    internal fun pauseScanning(): BluetoothScanPauseToken {
+        val token = pauses.acquire(running)
+        if (running) stopPlatformScan()
         return token
     }
 
-    /** Restores only a scanner that was running before [pauseForAdvertising]. */
     @Synchronized
-    internal fun resumeAfterAdvertising(token: BluetoothScanPauseToken): Boolean {
-        if (shutdown || !token.wasRunning) return false
-        if (running) return true
-        return startInternal(
-            profile = token.profile,
-            mode = token.mode,
-            fromRetry = false,
-        )
+    internal fun releasePause(token: BluetoothScanPauseToken, hasSubscribers: Boolean): Boolean {
+        if (!pauses.release(token) || shutdown || !hasSubscribers) return false
+        // Screen lock, target filters and the client-selected mode can change while paused.
+        return startInternal(configuredProfile, currentMode, fromRetry = false)
     }
 
     private fun setActiveProfile(profile: ScanProfile?) {
@@ -232,12 +215,13 @@ class BluetoothScanEngine(
     @Synchronized
     private fun startInternal(profile: ScanProfile, mode: ScannerMode, fromRetry: Boolean): Boolean {
         if (shutdown) return false
+        if (!fromRetry) pauses.requested = true
         configuredProfile = profile
         currentMode = mode
-        shouldRun = true
         if (!fromRetry) {
             cancelPendingRetry()
         }
+        if (!pauses.canStart) return false
         if (running) {
             return true
         }
@@ -344,7 +328,11 @@ class BluetoothScanEngine(
 
     @Synchronized
     fun stop() {
-        shouldRun = false
+        pauses.requested = false
+        stopPlatformScan()
+    }
+
+    private fun stopPlatformScan() {
         retryAttempt = 0
         cancelPendingRetry()
         if (!running) {
@@ -385,7 +373,7 @@ class BluetoothScanEngine(
     }
 
     private fun scheduleScanRetry(errorCode: Int, failureName: String) {
-        if (shutdown || !shouldRun) {
+        if (shutdown || !pauses.canStart) {
             return
         }
 
@@ -405,10 +393,10 @@ class BluetoothScanEngine(
                 synchronized(retryLock) {
                     retryJob = null
                 }
-                if (shutdown || !shouldRun || running) {
-                    return@launch
+                synchronized(this@BluetoothScanEngine) {
+                    if (shutdown || !pauses.canStart || running) return@launch
+                    startInternal(profile = configuredProfile, mode = currentMode, fromRetry = true)
                 }
-                startInternal(profile = configuredProfile, mode = currentMode, fromRetry = true)
             }
         }
     }

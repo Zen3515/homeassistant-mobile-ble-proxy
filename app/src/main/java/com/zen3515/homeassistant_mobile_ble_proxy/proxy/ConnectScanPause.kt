@@ -11,11 +11,12 @@ internal class ConnectScanPause(
 ) {
     private var pausedScan: BluetoothScanPauseToken? = null
 
-    /** Returns true when a running scan was stopped, so connecting should wait [PAUSE_BEFORE_CONNECT_MS]. */
+    /** A second request during the first one's settle interval must also wait. */
     fun pauseBeforeConnect(): Boolean {
+        pausedScan?.let { return it.wasRunning }
         val pauseToken = pauseScanning?.invoke() ?: return false
-        if (!pauseToken.wasRunning) return false
         pausedScan = pauseToken
+        if (!pauseToken.wasRunning) return false
         onLog("GATT connect: scan stopped for $PAUSE_BEFORE_CONNECT_MS ms before connecting")
         return true
     }
@@ -26,8 +27,8 @@ internal class ConnectScanPause(
         pausedScan = null
         if (resumeScanning(pauseToken)) {
             onLog("GATT connect: scan started again")
-        } else {
-            onLog("GATT connect: scan not started again because it is no longer requested")
+        } else if (pauseToken.wasRunning) {
+            onLog("GATT connect: scan remains stopped")
         }
     }
 

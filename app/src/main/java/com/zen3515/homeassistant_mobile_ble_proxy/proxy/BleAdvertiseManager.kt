@@ -134,17 +134,14 @@ internal class BleAdvertiseManager(
             }
         } finally {
             val token = scanPauseToken
-            if (token?.wasRunning == true) {
+            if (token != null) {
                 val resumed = runCatching { onResumeScanning(token) }
                     .onFailure { onError("Failed to resume scan after advertising: ${it.message}") }
                     .getOrDefault(false)
                 if (resumed) {
-                    onLog(
-                        "Restored BLE scan after advertising burst " +
-                            "(profile=${token.profile.name.lowercase()}, mode=${token.mode.name.lowercase()})",
-                    )
-                } else {
-                    onLog("BLE scan was not restored because it is no longer requested")
+                    onLog("Restored BLE scan after advertising burst")
+                } else if (token.wasRunning) {
+                    onLog("BLE scan remains stopped after advertising burst")
                 }
             }
         }

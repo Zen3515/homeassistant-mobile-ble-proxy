@@ -17,7 +17,8 @@ internal class GattConnectRetryPolicy {
         return false
     }
 
-    fun onConnected(address: Long) {
+    /** Also release retry state for requests that terminate without an Android callback. */
+    fun reset(address: Long) {
         retriedAddresses -= address
     }
 
