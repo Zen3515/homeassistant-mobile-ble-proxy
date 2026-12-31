@@ -121,6 +121,9 @@ jobs:
           artifact_name="${{ steps.version.outputs.artifact_name }}"
           cp "${apk_path}" "${artifact_name}"
           sha256sum "${artifact_name}" > "${artifact_name}.sha256"
+          printf 'versionName=%s\nversionCode=%s\n' \
+            "${{ steps.version.outputs.version_name }}" \
+            "${{ steps.version.outputs.version_code }}" > version.txt
 
           {
             echo "apk_path=${artifact_name}"
@@ -134,6 +137,7 @@ jobs:
           name: ${{ github.ref_name }}
           prerelease: true
           generate_release_notes: true
+          fail_on_unmatched_files: true
           body: |
             Android build for `${{ github.ref_name }}`.
 
@@ -143,3 +147,4 @@ jobs:
           files: |
             ${{ steps.artifacts.outputs.apk_path }}
             ${{ steps.artifacts.outputs.checksum_path }}
+            version.txt

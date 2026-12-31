@@ -35,7 +35,7 @@ For a signed local release, supply `ANDROID_RELEASE_STORE_FILE`, `ANDROID_RELEAS
 
 ## Publish a GitHub release
 
-The repository’s release workflow runs when a `vYYYY.M.P` tag is pushed. For example, `v2026.0.3` produces version name `2026.0.3` and version code `20260003`. The workflow builds a signed APK and attaches it and its SHA-256 checksum to a GitHub pre-release. [Release workflow](../.github/workflows/release.yml).
+The [release workflow](../.github/workflows/release.yml) runs when a `vYYYY.M.P` tag is pushed. For example, `v2026.0.3` produces version name `2026.0.3` and version code `20260003`. The workflow attaches the signed APK, its SHA-256 checksum and `version.txt` to a GitHub prerelease.
 
 Configure these GitHub Actions repository secrets before tagging a release.
 
@@ -54,7 +54,16 @@ base64 -w 0 android-release.jks > android-release.jks.base64
 
 ## Prepare a release for F-Droid
 
-Before tagging, update the [English store listing](../fastlane/metadata/android/en-US/) and add release notes in `changelogs/<versionCode>.txt` (up to 500 characters). F-Droid reads these files from the commit it builds. Keep the APK filename and the generated `versionCode` line in the GitHub release notes intact. The update check reads the tag and code from GitHub’s [latest stable release](https://api.github.com/repos/Zen3515/homeassistant-mobile-ble-proxy/releases/latest), so a prerelease won’t trigger an update.
+Before tagging, update the [English store listing](../fastlane/metadata/android/en-US/) and add release notes in `changelogs/<versionCode>.txt` (up to 500 characters). F-Droid reads these files from the commit it builds.
+
+The workflow generates `version.txt` from the same values passed to Gradle. Here is the file for `v2026.12.6`.
+
+```text
+versionName=2026.12.6
+versionCode=20261206
+```
+
+Before promoting the prerelease, check that all three assets are present. Keep the APK filename and the two field names in `version.txt` unchanged. F-Droid reads [the latest stable release’s version.txt](https://github.com/Zen3515/homeassistant-mobile-ble-proxy/releases/latest/download/version.txt), so prereleases do not trigger updates.
 
 After promoting a release to stable, run the following in the `fdroiddata` checkout with [fdroidserver](https://gitlab.com/fdroid/fdroidserver) installed. Use `--allow-dirty` only when the pending change is your own packaging recipe.
 
