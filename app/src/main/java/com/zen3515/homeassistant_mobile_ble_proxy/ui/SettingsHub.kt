@@ -84,7 +84,7 @@ internal fun AndroidSetupScreen(
         MenuGroup {
             if (!permissionsGranted) {
                 ActionRow(
-                    Icons.Outlined.Bluetooth,
+                    Icons.Outlined.AdminPanelSettings,
                     if (requestBackgroundLocation) "Allow background scanning" else "Grant permissions",
                     if (requestBackgroundLocation) "Choose “Allow all the time” so the proxy can scan when it starts in the background."
                     else "Allow nearby devices, location and notifications as requested by Android.",

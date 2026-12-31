@@ -147,15 +147,15 @@ private fun StatusPanel(runtime: ProxyRuntimeSnapshot, nodeName: String, onProxy
             .background(Brush.linearGradient(listOf(SignalDeep, SignalViolet))),
     ) {
         Canvas(Modifier.matchParentSize()) {
-            val center = Offset(size.width - 52.dp.toPx(), size.height * 0.47f)
+            val center = Offset(size.width - 52.dp.toPx(), size.height / 2f)
             for (radius in listOf(47.dp, 70.dp, 93.dp, 116.dp, 139.dp)) {
                 drawCircle(Color.White.copy(alpha = 0.13f), radius.toPx(), center, style = Stroke(1.dp.toPx()))
             }
         }
         Icon(
-            painterResource(R.mipmap.ic_launcher_monochrome), null,
-            Modifier.align(Alignment.CenterEnd).offset(x = 22.dp).size(144.dp),
-            tint = Color.White.copy(alpha = 0.92f),
+            painterResource(R.drawable.ic_relay), null,
+            Modifier.align(Alignment.CenterEnd).padding(end = 4.dp).size(96.dp),
+            tint = Color.Unspecified,
         )
         Column(Modifier.padding(22.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text("ESPHome proxy", style = MaterialTheme.typography.labelLarge, color = Color.White.copy(alpha = 0.9f))

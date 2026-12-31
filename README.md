@@ -1,4 +1,4 @@
-<img src="app/src/main/res/mipmap-hdpi/ic_launcher.png" alt="">
+<img src="fastlane/metadata/android/en-US/images/icon.png" width="72" height="72" alt="">
 
 # Home Assistant Mobile BLE Proxy
 
@@ -26,9 +26,9 @@ If a release APK requires Android 7, you can use Android 5 or 6 with a [build fr
 
 <table>
   <tr>
-    <td><a href="docs/screenshots/overview-light.png"><img src="docs/screenshots/overview-light.png" alt="Overview in light mode, showing the running proxy and Home Assistant connection shortcut"></a></td>
-    <td><a href="docs/screenshots/logs-dark.png"><img src="docs/screenshots/logs-dark.png" alt="Logs in dark mode, showing timestamped events from a running proxy"></a></td>
-    <td><a href="docs/screenshots/configuration-dark.png"><img src="docs/screenshots/configuration-dark.png" alt="Proxy configuration in dark mode, with sections for networking, scanning, and devices"></a></td>
+    <td><a href="fastlane/metadata/android/en-US/images/phoneScreenshots/1.png"><img src="fastlane/metadata/android/en-US/images/phoneScreenshots/1.png" alt="Overview in light mode, showing the running proxy and Home Assistant connection shortcut"></a></td>
+    <td><a href="fastlane/metadata/android/en-US/images/phoneScreenshots/3.png"><img src="fastlane/metadata/android/en-US/images/phoneScreenshots/3.png" alt="Logs in dark mode, showing timestamped events from a running proxy"></a></td>
+    <td><a href="fastlane/metadata/android/en-US/images/phoneScreenshots/2.png"><img src="fastlane/metadata/android/en-US/images/phoneScreenshots/2.png" alt="Proxy configuration in dark mode, with sections for networking, scanning, and devices"></a></td>
   </tr>
 </table>
 

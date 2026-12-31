@@ -27,13 +27,13 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.outlined.BluetoothSearching
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.FilterAlt
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.NetworkCheck
+import androidx.compose.material.icons.outlined.Radar
 import androidx.compose.material.icons.outlined.Router
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Visibility
@@ -284,7 +284,7 @@ internal fun SettingsScreen(
             }
             EditorSection(
                 title = "Scanner", summary = "${draftSettings.scannerMode.label()} mode · Health checks",
-                icon = Icons.AutoMirrored.Outlined.BluetoothSearching,
+                icon = Icons.Outlined.Radar,
                 valid = scannerValid,
             ) {
                 Column(Modifier.selectableGroup()) {

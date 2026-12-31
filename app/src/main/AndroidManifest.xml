@@ -76,7 +76,7 @@
             android:name=".proxy.BleProxyTileService"
             android:enabled="@bool/has_quick_settings_tile"
             android:exported="true"
-            android:icon="@drawable/ic_qs_ble_proxy"
+            android:icon="@drawable/ic_relay"
             android:label="@string/qs_tile_label"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
             tools:targetApi="n">
