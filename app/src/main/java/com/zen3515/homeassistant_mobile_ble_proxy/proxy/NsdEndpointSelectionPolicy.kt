@@ -17,7 +17,9 @@ object NsdEndpointSelectionPolicy {
         }
 
         return when (mode) {
-            NsdInterfaceMode.AUTO -> chooseFrom(candidates)
+            // During a VPN transition Android can have no usable default. Wait for
+            // it rather than advertising on an arbitrary non-default interface.
+            NsdInterfaceMode.AUTO -> candidates.firstOrNull { it.isActiveNetwork }?.endpoint
             NsdInterfaceMode.PREFERRED -> choosePreferredTransport(
                 transportOrder = NsdAdvertiseDefaults.sanitizeTransportOrder(transportOrder),
                 candidates = candidates,

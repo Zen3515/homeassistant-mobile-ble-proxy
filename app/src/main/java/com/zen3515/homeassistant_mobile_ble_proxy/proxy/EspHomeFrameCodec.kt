@@ -66,6 +66,10 @@ object EspHomeFrameCodec {
             if (value == -1) {
                 throw IOException("Unexpected EOF while reading variable-length integer")
             }
+            // Length and type must both fit a nonnegative Int before shifting.
+            if (shift == 28 && value > 0x07) {
+                throw IOException("ESPHome frame integer overflow")
+            }
 
             result = result or ((value and 0x7F) shl shift)
             if ((value and 0x80) == 0) {

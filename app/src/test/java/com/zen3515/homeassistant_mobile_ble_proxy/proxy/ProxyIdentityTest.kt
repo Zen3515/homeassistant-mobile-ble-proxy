@@ -18,6 +18,7 @@ class ProxyIdentityTest {
         assertNull(ProxyIdentity.normalizeMacAddress(""))
         assertNull(ProxyIdentity.normalizeMacAddress("aa:bb:cc"))
         assertNull(ProxyIdentity.normalizeMacAddress("zz:bb:cc:dd:ee:ff"))
+        assertNull(ProxyIdentity.normalizeMacAddress("１２:bb:cc:dd:ee:ff"))
     }
 
     @Test

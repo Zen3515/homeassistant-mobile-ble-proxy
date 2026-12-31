@@ -48,24 +48,29 @@ class BluetoothGattProxyManager internal constructor(
             val connected: Boolean,
             val mtu: Int,
             val error: Int,
+            val recipients: Set<GattClient>,
+            val linkReleased: Boolean = !connected,
         ) : Event
 
         data class DevicePairing(
             val address: Long,
             val paired: Boolean,
             val error: Int,
+            val client: GattClient,
         ) : Event
 
         data class DeviceUnpairing(
             val address: Long,
             val success: Boolean,
             val error: Int,
+            val client: GattClient,
         ) : Event
 
         data class DeviceClearCache(
             val address: Long,
             val success: Boolean,
             val error: Int,
+            val client: GattClient,
         ) : Event
 
         data class ConnectionsChanged(
@@ -77,34 +82,40 @@ class BluetoothGattProxyManager internal constructor(
         data class GattServicesComplete(
             val address: Long,
             val services: List<EspHomeProtoCodec.GattService>,
+            val recipients: Set<GattClient>,
         ) : Event
 
         class GattRead(
             val address: Long,
             val handle: Int,
             val data: ByteArray,
+            val client: GattClient,
         ) : Event
 
         data class GattWrite(
             val address: Long,
             val handle: Int,
+            val client: GattClient,
         ) : Event
 
         data class GattNotify(
             val address: Long,
             val handle: Int,
+            val client: GattClient,
         ) : Event
 
         class GattNotifyData(
             val address: Long,
             val handle: Int,
             val data: ByteArray,
+            val recipients: Set<GattClient>,
         ) : Event
 
         data class GattError(
             val address: Long,
             val handle: Int,
             val error: Int,
+            val client: GattClient,
         ) : Event
     }
 
@@ -119,13 +130,17 @@ class BluetoothGattProxyManager internal constructor(
         UNPAIR,
     }
 
+    private class BondRequest(val action: BondAction, val client: GattClient)
+
     private class ClearCacheSession(
+        val client: GattClient,
         val gatt: BluetoothGatt,
-        var completed: Boolean = false,
         var timeout: Runnable? = null,
     )
 
     private sealed interface PendingOperation {
+        val client: GattClient? get() = null
+        val replyTo: GattClient? get() = client
         val errorHandle: Int
 
         data object DiscoverServices : PendingOperation {
@@ -135,6 +150,7 @@ class BluetoothGattProxyManager internal constructor(
         data class ReadCharacteristic(
             val handle: Int,
             val characteristic: BluetoothGattCharacteristic,
+            override val client: GattClient,
         ) : PendingOperation {
             override val errorHandle: Int = handle
         }
@@ -142,6 +158,7 @@ class BluetoothGattProxyManager internal constructor(
         data class ReadDescriptor(
             val handle: Int,
             val descriptor: BluetoothGattDescriptor,
+            override val client: GattClient,
         ) : PendingOperation {
             override val errorHandle: Int = handle
         }
@@ -151,7 +168,11 @@ class BluetoothGattProxyManager internal constructor(
             val characteristic: BluetoothGattCharacteristic,
             val data: ByteArray,
             val withResponse: Boolean,
+            override val client: GattClient,
         ) : PendingOperation {
+            // Clients match replies by address and handle. A reply to a command can
+            // complete the next request. Keep the owner until Android calls back.
+            override val replyTo: GattClient? get() = client.takeIf { withResponse }
             override val errorHandle: Int = handle
         }
 
@@ -159,24 +180,18 @@ class BluetoothGattProxyManager internal constructor(
             val handle: Int,
             val descriptor: BluetoothGattDescriptor,
             val data: ByteArray,
+            override val client: GattClient,
         ) : PendingOperation {
             override val errorHandle: Int = handle
         }
 
-        class Notify(
-            val handle: Int,
-            val characteristic: BluetoothGattCharacteristic,
-            val clientConfigDescriptor: BluetoothGattDescriptor,
-            val enable: Boolean,
-        ) : PendingOperation {
-            override val errorHandle: Int = handle
-        }
-
-        data class NotifyHandle(
+        class NotifyHandle(
             val handle: Int,
             val enable: Boolean,
+            override val client: GattClient,
         ) : PendingOperation {
             override val errorHandle: Int = handle
+            var descriptor: BluetoothGattDescriptor? = null
         }
     }
 
@@ -188,6 +203,7 @@ class BluetoothGattProxyManager internal constructor(
         var state: ConnectionState,
         var mtu: Int,
         val disconnectWatchdog: DisconnectWatchdog,
+        val operation: GattOperationSlot<PendingOperation>,
         var lastOfferedHandleTable: GattHandleTable?,
     ) {
         val readyGate = GattConnectionReadyGate(serviceCachePolicy)
@@ -201,16 +217,14 @@ class BluetoothGattProxyManager internal constructor(
         var rediscoverServicesWhenIdle: Boolean = false
         var discardNextServiceDiscoveryResult: Boolean = false
         var pendingServiceDiscoveryReason: String? = null
-        var emitServicesAfterDiscovery: Boolean = false
-        var emitServicesAfterMtu: Boolean = false
-        var emitPairingSuccessAfterDiscovery: Boolean = false
+        val requests = GattRequests()
+        var pairingClient: GattClient? = null
         val services: MutableList<EspHomeProtoCodec.GattService> = mutableListOf()
         val characteristicsByHandle: MutableMap<Int, BluetoothGattCharacteristic> = mutableMapOf()
         val characteristicHandlesByCharacteristic: MutableMap<BluetoothGattCharacteristic, Int> = mutableMapOf()
         val descriptorsByHandle: MutableMap<Int, BluetoothGattDescriptor> = mutableMapOf()
 
         val pendingOperations: ArrayDeque<PendingOperation> = ArrayDeque()
-        var inFlightOperation: PendingOperation? = null
         val teardownGuard = ConnectionTeardownGuard()
     }
 
@@ -225,8 +239,9 @@ class BluetoothGattProxyManager internal constructor(
     private val connectRetries = GattConnectRetryPolicy()
     private val scanPause = ConnectScanPause(onPauseScanning, onResumeScanning, onLog = ::logInfo)
     private val connections = linkedMapOf<Long, Connection>()
+    private val linkOwners = GattLinkOwners()
     private val offeredHandleTables = linkedMapOf<Long, GattHandleTable>()
-    private val pendingBondActions = mutableMapOf<Long, BondAction>()
+    private val pendingBondActions = mutableMapOf<Long, BondRequest>()
     private val pendingBondTimeouts = mutableMapOf<Long, Runnable>()
     private val pendingClearCacheSessions = mutableMapOf<Long, ClearCacheSession>()
     private var bondReceiverRegistered = false
@@ -293,112 +308,114 @@ class BluetoothGattProxyManager internal constructor(
         }
     }
 
-    fun handleDeviceRequest(request: EspHomeProtoCodec.DeviceRequest) {
+    fun releaseClient(client: GattClient, disconnected: Boolean) {
         runOnMain {
             if (stopped) return@runOnMain
-            when (request.requestType) {
-                EspHomeProtoCodec.BluetoothDeviceRequestType.CONNECT -> connectDevice(
-                    address = request.address,
-                    serviceCachePolicy = GattServiceCachePolicy.LEGACY,
-                )
+            connections.values.forEach { it.detach(client) }
+            // Android may still complete the bond. A replacement client can
+            // wait for that broadcast without inheriting the old request.
+            pendingBondActions.filterValues { it.client === client }.keys.forEach { address ->
+                pendingBondActions.remove(address)
+                clearBondTimeout(address)
+            }
+            pendingClearCacheSessions.filterValues { it.client === client }.keys.forEach { address ->
+                finishClearCacheSession(address, error = null)
+            }
+            linkOwners.release(client, disconnected).forEach(::disconnectDevice)
+        }
+    }
 
-                EspHomeProtoCodec.BluetoothDeviceRequestType.CONNECT_V3_WITH_CACHE -> connectDevice(
-                    address = request.address,
-                    serviceCachePolicy = GattServiceCachePolicy.PREFER_PLATFORM_CACHE,
-                )
-
+    fun handleDeviceRequest(request: EspHomeProtoCodec.DeviceRequest, client: GattClient) {
+        runOnMain {
+            if (stopped || client.disconnected) return@runOnMain
+            val policy = when (request.requestType) {
+                EspHomeProtoCodec.BluetoothDeviceRequestType.CONNECT -> GattServiceCachePolicy.LEGACY
+                EspHomeProtoCodec.BluetoothDeviceRequestType.CONNECT_V3_WITH_CACHE -> GattServiceCachePolicy.PREFER_PLATFORM_CACHE
                 EspHomeProtoCodec.BluetoothDeviceRequestType.CONNECT_V3_WITHOUT_CACHE,
-                -> connectDevice(
-                    address = request.address,
-                    serviceCachePolicy = GattServiceCachePolicy.FORCE_DISCOVERY,
-                )
+                -> GattServiceCachePolicy.FORCE_DISCOVERY
+                EspHomeProtoCodec.BluetoothDeviceRequestType.DISCONNECT ->
+                    return@runOnMain requestDisconnect(request.address, client)
+                EspHomeProtoCodec.BluetoothDeviceRequestType.PAIR -> return@runOnMain handlePairRequest(request.address, client)
+                EspHomeProtoCodec.BluetoothDeviceRequestType.UNPAIR -> return@runOnMain handleUnpairRequest(request.address, client)
+                EspHomeProtoCodec.BluetoothDeviceRequestType.CLEAR_CACHE -> return@runOnMain handleClearCacheRequest(request.address, client)
+            }
+            connectDevice(request.address, policy, client)
+        }
+    }
 
-                EspHomeProtoCodec.BluetoothDeviceRequestType.DISCONNECT -> disconnectDevice(request.address)
+    private fun reportGattError(address: Long, handle: Int, error: Int, replyTo: GattClient?) {
+        if (replyTo != null) {
+            emit(Event.GattError(address, handle, error, replyTo))
+        } else {
+            logInfo("GATT write without response failed for handle $handle: error=$error")
+        }
+    }
 
-                EspHomeProtoCodec.BluetoothDeviceRequestType.PAIR -> handlePairRequest(request.address)
-                EspHomeProtoCodec.BluetoothDeviceRequestType.UNPAIR -> handleUnpairRequest(request.address)
-                EspHomeProtoCodec.BluetoothDeviceRequestType.CLEAR_CACHE -> handleClearCacheRequest(request.address)
+    private fun connectionForRequest(
+        address: Long,
+        handle: Int,
+        client: GattClient,
+        replyTo: GattClient? = client,
+    ): Connection? {
+        if (stopped || client.disconnected) return null
+        val connection = connections[address]
+        if (connection?.state != ConnectionState.CONNECTED || !linkOwners.owns(address, client)) {
+            reportGattError(address, handle, ERROR_NOT_CONNECTED, replyTo)
+            return null
+        }
+        return connection
+    }
+
+    fun handleGetServices(address: Long, client: GattClient) {
+        runOnMain {
+            val connection = connectionForRequest(address, 0, client) ?: return@runOnMain
+            connection.requests.requestServices(client)
+            val loaded = connection.servicesLoaded ||
+                (!connection.serviceRefreshRequired && connection.serviceCachePolicy.allowsPlatformCache &&
+                    tryPopulateServiceCacheFromPlatform(connection, "get_services request"))
+            if (connection.serviceRefreshRequired || !loaded) {
+                requestServiceDiscovery(connection, "get_services request")
+            } else if (!connection.mtuNegotiationPending) {
+                emitServices(connection)
             }
         }
     }
 
-    fun handleGetServices(address: Long) {
+    fun handleRead(request: EspHomeProtoCodec.AddressHandle, client: GattClient) {
         runOnMain {
-            val connection = connections[address]
-            if (connection == null || connection.state != ConnectionState.CONNECTED) {
-                emit(Event.GattError(address = address, handle = 0, error = ERROR_NOT_CONNECTED))
-                return@runOnMain
-            }
+            val connection = connectionForRequest(request.address, request.handle, client) ?: return@runOnMain
 
-            if (connection.servicesLoaded && !connection.serviceRefreshRequired) {
-                connection.emitServicesAfterDiscovery = false
-                if (connection.mtuNegotiationPending) {
-                    deferServicesUntilInitialMtu(connection, "already-loaded services")
-                } else {
-                    emitServices(connection)
-                }
-                return@runOnMain
-            }
-
-            if (connection.serviceCachePolicy.allowsPlatformCache &&
-                !connection.serviceRefreshRequired &&
-                tryPopulateServiceCacheFromPlatform(connection, "get_services request")
-            ) {
-                connection.emitServicesAfterDiscovery = false
-                if (connection.mtuNegotiationPending) {
-                    deferServicesUntilInitialMtu(connection, "platform cache")
-                } else {
-                    emitServices(connection)
-                }
-                return@runOnMain
-            }
-
-            connection.emitServicesAfterDiscovery = true
-            requestServiceDiscovery(connection, "get_services request")
-        }
-    }
-
-    fun handleRead(request: EspHomeProtoCodec.AddressHandle) {
-        runOnMain {
-            val connection = connections[request.address]
-            if (connection == null || connection.state != ConnectionState.CONNECTED) {
-                emit(Event.GattError(address = request.address, handle = request.handle, error = ERROR_NOT_CONNECTED))
-                return@runOnMain
-            }
-
-            if (!ensureServiceCache(connection, request.handle)) {
+            if (!ensureServiceCache(connection, request.handle, client)) {
                 return@runOnMain
             }
             val characteristic = connection.characteristicsByHandle[request.handle]
             if (characteristic == null) {
-                emit(Event.GattError(address = request.address, handle = request.handle, error = ERROR_INVALID_HANDLE))
+                emit(Event.GattError(request.address, request.handle, ERROR_INVALID_HANDLE, client))
                 return@runOnMain
             }
 
-            enqueueOperation(connection, PendingOperation.ReadCharacteristic(request.handle, characteristic))
+            enqueueOperation(connection, PendingOperation.ReadCharacteristic(request.handle, characteristic, client))
         }
     }
 
-    fun handleWrite(request: EspHomeProtoCodec.GattWriteRequest) {
+    fun handleWrite(request: EspHomeProtoCodec.GattWriteRequest, client: GattClient) {
         runOnMain {
-            val connection = connections[request.address]
-            if (connection == null || connection.state != ConnectionState.CONNECTED) {
-                emit(Event.GattError(address = request.address, handle = request.handle, error = ERROR_NOT_CONNECTED))
-                return@runOnMain
-            }
+            val replyTo = client.takeIf { request.response }
+            val connection = connectionForRequest(request.address, request.handle, client, replyTo) ?: return@runOnMain
 
-            if (!ensureServiceCache(connection, request.handle)) {
+            if (!ensureServiceCache(connection, request.handle, replyTo)) {
                 return@runOnMain
             }
             val characteristic = connection.characteristicsByHandle[request.handle]
             if (characteristic == null) {
-                emit(Event.GattError(address = request.address, handle = request.handle, error = ERROR_INVALID_HANDLE))
+                reportGattError(request.address, request.handle, ERROR_INVALID_HANDLE, replyTo)
                 return@runOnMain
             }
 
             enqueueOperation(
                 connection,
                 PendingOperation.WriteCharacteristic(
+                    client = client,
                     handle = request.handle,
                     characteristic = characteristic,
                     data = request.data,
@@ -408,47 +425,40 @@ class BluetoothGattProxyManager internal constructor(
         }
     }
 
-    fun handleReadDescriptor(request: EspHomeProtoCodec.AddressHandle) {
+    fun handleReadDescriptor(request: EspHomeProtoCodec.AddressHandle, client: GattClient) {
         runOnMain {
-            val connection = connections[request.address]
-            if (connection == null || connection.state != ConnectionState.CONNECTED) {
-                emit(Event.GattError(address = request.address, handle = request.handle, error = ERROR_NOT_CONNECTED))
-                return@runOnMain
-            }
+            val connection = connectionForRequest(request.address, request.handle, client) ?: return@runOnMain
 
-            if (!ensureServiceCache(connection, request.handle)) {
+            if (!ensureServiceCache(connection, request.handle, client)) {
                 return@runOnMain
             }
             val descriptor = connection.descriptorsByHandle[request.handle]
             if (descriptor == null) {
-                emit(Event.GattError(address = request.address, handle = request.handle, error = ERROR_INVALID_HANDLE))
+                emit(Event.GattError(request.address, request.handle, ERROR_INVALID_HANDLE, client))
                 return@runOnMain
             }
 
-            enqueueOperation(connection, PendingOperation.ReadDescriptor(request.handle, descriptor))
+            enqueueOperation(connection, PendingOperation.ReadDescriptor(request.handle, descriptor, client))
         }
     }
 
-    fun handleWriteDescriptor(request: EspHomeProtoCodec.GattWriteDescriptorRequest) {
+    fun handleWriteDescriptor(request: EspHomeProtoCodec.GattWriteDescriptorRequest, client: GattClient) {
         runOnMain {
-            val connection = connections[request.address]
-            if (connection == null || connection.state != ConnectionState.CONNECTED) {
-                emit(Event.GattError(address = request.address, handle = request.handle, error = ERROR_NOT_CONNECTED))
-                return@runOnMain
-            }
+            val connection = connectionForRequest(request.address, request.handle, client) ?: return@runOnMain
 
-            if (!ensureServiceCache(connection, request.handle)) {
+            if (!ensureServiceCache(connection, request.handle, client)) {
                 return@runOnMain
             }
             val descriptor = connection.descriptorsByHandle[request.handle]
             if (descriptor == null) {
-                emit(Event.GattError(address = request.address, handle = request.handle, error = ERROR_INVALID_HANDLE))
+                emit(Event.GattError(request.address, request.handle, ERROR_INVALID_HANDLE, client))
                 return@runOnMain
             }
 
             enqueueOperation(
                 connection,
                 PendingOperation.WriteDescriptor(
+                    client = client,
                     handle = request.handle,
                     descriptor = descriptor,
                     data = request.data,
@@ -457,17 +467,14 @@ class BluetoothGattProxyManager internal constructor(
         }
     }
 
-    fun handleNotify(request: EspHomeProtoCodec.GattNotifyRequest) {
+    fun handleNotify(request: EspHomeProtoCodec.GattNotifyRequest, client: GattClient) {
         runOnMain {
-            val connection = connections[request.address]
-            if (connection == null || connection.state != ConnectionState.CONNECTED) {
-                emit(Event.GattError(address = request.address, handle = request.handle, error = ERROR_NOT_CONNECTED))
-                return@runOnMain
-            }
+            val connection = connectionForRequest(request.address, request.handle, client) ?: return@runOnMain
 
             enqueueOperation(
                 connection,
                 PendingOperation.NotifyHandle(
+                    client = client,
                     handle = request.handle,
                     enable = request.enable,
                 ),
@@ -475,8 +482,14 @@ class BluetoothGattProxyManager internal constructor(
         }
     }
 
-    fun createBondIfUnbonded(address: Long): Boolean {
-        val connection = connections[address] ?: return false
+    fun createBondIfUnbonded(address: Long) {
+        runOnMain {
+            val connection = connections[address] ?: return@runOnMain
+            if (!stopped && connection.state == ConnectionState.CONNECTED) createBondIfUnbonded(connection)
+        }
+    }
+
+    private fun createBondIfUnbonded(connection: Connection): Boolean {
         val device = connection.gatt.device
         if (!hasConnectPermission()) {
             logInfo("GATT auto-pair skipped for ${connection.macAddress}: missing BLUETOOTH_CONNECT permission")
@@ -503,27 +516,25 @@ class BluetoothGattProxyManager internal constructor(
         return true
     }
 
-    private fun handlePairRequest(address: Long) {
-        if (!hasConnectPermission()) {
-            emit(Event.DevicePairing(address = address, paired = false, error = ERROR_PERMISSION_DENIED))
+    private fun handlePairRequest(address: Long, client: GattClient) {
+        if (address in pendingBondActions || connections[address]?.pairingClient != null) {
+            emit(Event.DevicePairing(address, paired = false, error = ERROR_BUSY, client = client))
             return
         }
-
-        val localAdapter = adapter
-        if (localAdapter == null || !localAdapter.isEnabled) {
-            emit(Event.DevicePairing(address = address, paired = false, error = ERROR_NOT_CONNECTED))
+        val localAdapter = enabledAdapterOrFail { error ->
+            emit(Event.DevicePairing(client = client, address = address, paired = false, error = error))
             return
         }
 
         val device = resolveDevice(localAdapter, address) ?: run {
-            emit(Event.DevicePairing(address = address, paired = false, error = ERROR_INVALID_HANDLE))
+            emit(Event.DevicePairing(client = client, address = address, paired = false, error = ERROR_INVALID_HANDLE))
             return
         }
 
         val bondState = try {
             device.bondState
         } catch (securityException: SecurityException) {
-            emit(Event.DevicePairing(address = address, paired = false, error = ERROR_PERMISSION_DENIED))
+            emit(Event.DevicePairing(client = client, address = address, paired = false, error = ERROR_PERMISSION_DENIED))
             onError("Pair request permission denied for ${device.address}: ${securityException.message}")
             return
         }
@@ -532,14 +543,15 @@ class BluetoothGattProxyManager internal constructor(
             connections[address]?.takeIf { it.state == ConnectionState.CONNECTED }?.let { connection ->
                 logInfo("GATT pair request for ${connection.macAddress}: already bonded, responding without rediscovery")
             }
-            emit(Event.DevicePairing(address = address, paired = true, error = 0))
+            emit(Event.DevicePairing(client = client, address = address, paired = true, error = 0))
             return
         }
 
-        registerBondReceiverIfNeeded()
-        clearBondTimeout(address)
-        pendingBondActions[address] = BondAction.PAIR
-        scheduleBondTimeout(address, BondAction.PAIR)
+        if (!registerBondReceiverIfNeeded()) {
+            emit(Event.DevicePairing(client = client, address = address, paired = false, error = ERROR_OPERATION_FAILED))
+            return
+        }
+        startBondRequest(address, BondRequest(BondAction.PAIR, client))
 
         if (bondState == BluetoothDevice.BOND_BONDING) {
             return
@@ -548,7 +560,9 @@ class BluetoothGattProxyManager internal constructor(
         val started = try {
             device.createBond()
         } catch (securityException: SecurityException) {
-            emit(Event.DevicePairing(address = address, paired = false, error = ERROR_PERMISSION_DENIED))
+            emit(Event.DevicePairing(client = client, address = address, paired = false, error = ERROR_PERMISSION_DENIED))
+            pendingBondActions.remove(address)
+            clearBondTimeout(address)
             onError("Pair request permission denied for ${device.address}: ${securityException.message}")
             return
         } catch (throwable: Throwable) {
@@ -559,44 +573,43 @@ class BluetoothGattProxyManager internal constructor(
         if (!started) {
             pendingBondActions.remove(address)
             clearBondTimeout(address)
-            emit(Event.DevicePairing(address = address, paired = false, error = ERROR_OPERATION_FAILED))
+            emit(Event.DevicePairing(client = client, address = address, paired = false, error = ERROR_OPERATION_FAILED))
         }
     }
 
-    private fun handleUnpairRequest(address: Long) {
-        if (!hasConnectPermission()) {
-            emit(Event.DeviceUnpairing(address = address, success = false, error = ERROR_PERMISSION_DENIED))
+    private fun handleUnpairRequest(address: Long, client: GattClient) {
+        if (address in pendingBondActions || connections[address]?.pairingClient != null) {
+            emit(Event.DeviceUnpairing(address, success = false, error = ERROR_BUSY, client = client))
             return
         }
-
-        val localAdapter = adapter
-        if (localAdapter == null || !localAdapter.isEnabled) {
-            emit(Event.DeviceUnpairing(address = address, success = false, error = ERROR_NOT_CONNECTED))
+        val localAdapter = enabledAdapterOrFail { error ->
+            emit(Event.DeviceUnpairing(client = client, address = address, success = false, error = error))
             return
         }
 
         val device = resolveDevice(localAdapter, address) ?: run {
-            emit(Event.DeviceUnpairing(address = address, success = false, error = ERROR_INVALID_HANDLE))
+            emit(Event.DeviceUnpairing(client = client, address = address, success = false, error = ERROR_INVALID_HANDLE))
             return
         }
 
         val bondState = try {
             device.bondState
         } catch (securityException: SecurityException) {
-            emit(Event.DeviceUnpairing(address = address, success = false, error = ERROR_PERMISSION_DENIED))
+            emit(Event.DeviceUnpairing(client = client, address = address, success = false, error = ERROR_PERMISSION_DENIED))
             onError("Unpair request permission denied for ${device.address}: ${securityException.message}")
             return
         }
 
         if (bondState == BluetoothDevice.BOND_NONE) {
-            emit(Event.DeviceUnpairing(address = address, success = true, error = 0))
+            emit(Event.DeviceUnpairing(client = client, address = address, success = true, error = 0))
             return
         }
 
-        registerBondReceiverIfNeeded()
-        clearBondTimeout(address)
-        pendingBondActions[address] = BondAction.UNPAIR
-        scheduleBondTimeout(address, BondAction.UNPAIR)
+        if (!registerBondReceiverIfNeeded()) {
+            emit(Event.DeviceUnpairing(client = client, address = address, success = false, error = ERROR_OPERATION_FAILED))
+            return
+        }
+        startBondRequest(address, BondRequest(BondAction.UNPAIR, client))
 
         val started = runCatching {
             val removeBond = device.javaClass.getMethod("removeBond")
@@ -609,27 +622,28 @@ class BluetoothGattProxyManager internal constructor(
         if (!started) {
             pendingBondActions.remove(address)
             clearBondTimeout(address)
-            emit(Event.DeviceUnpairing(address = address, success = false, error = ERROR_OPERATION_FAILED))
+            emit(Event.DeviceUnpairing(client = client, address = address, success = false, error = ERROR_OPERATION_FAILED))
         }
     }
 
-    private fun handleClearCacheRequest(address: Long) {
-        if (!hasConnectPermission()) {
-            emit(Event.DeviceClearCache(address = address, success = false, error = ERROR_PERMISSION_DENIED))
-            return
-        }
-
-        val localAdapter = adapter
-        if (localAdapter == null || !localAdapter.isEnabled) {
-            emit(Event.DeviceClearCache(address = address, success = false, error = ERROR_NOT_CONNECTED))
+    private fun handleClearCacheRequest(address: Long, client: GattClient) {
+        val localAdapter = enabledAdapterOrFail { error ->
+            emit(Event.DeviceClearCache(client = client, address = address, success = false, error = error))
             return
         }
 
         val existing = connections[address]
         if (existing != null) {
+            if (!linkOwners.owns(address, client) || existing.state != ConnectionState.CONNECTED ||
+                existing.operation.current != null || existing.mtuNegotiationPending
+            ) {
+                emit(Event.DeviceClearCache(address, false, ERROR_BUSY, client))
+                return
+            }
             val refreshed = invokeRefresh(existing.gatt)
             emit(
                 Event.DeviceClearCache(
+                    client = client,
                     address = address,
                     success = refreshed,
                     error = if (refreshed) 0 else ERROR_OPERATION_FAILED,
@@ -638,13 +652,17 @@ class BluetoothGattProxyManager internal constructor(
             return
         }
 
-        if (address in pendingConnects.addresses || pendingClearCacheSessions.containsKey(address)) {
-            emit(Event.DeviceClearCache(address = address, success = false, error = ERROR_BUSY))
+        if (address in pendingConnects.addresses || address in pendingClearCacheSessions) {
+            emit(Event.DeviceClearCache(address, false, ERROR_BUSY, client))
+            return
+        }
+        if (allocatedSnapshot.size >= maxConnections) {
+            emit(Event.DeviceClearCache(address, false, ERROR_NO_RESOURCES, client))
             return
         }
 
         val device = resolveDevice(localAdapter, address) ?: run {
-            emit(Event.DeviceClearCache(address = address, success = false, error = ERROR_INVALID_HANDLE))
+            emit(Event.DeviceClearCache(client = client, address = address, success = false, error = ERROR_INVALID_HANDLE))
             return
         }
 
@@ -657,26 +675,16 @@ class BluetoothGattProxyManager internal constructor(
                         return@runOnMain
                     }
 
-                    if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
-                        val refreshed = invokeRefresh(gatt)
-                        session.completed = true
-                        emit(
-                            Event.DeviceClearCache(
-                                address = address,
-                                success = refreshed,
-                                error = if (refreshed) 0 else ERROR_OPERATION_FAILED,
-                            )
-                        )
-                        disconnectGattQuietly(gatt, "clear-cache $address")
-                        return@runOnMain
-                    }
-
-                    if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                        finishClearCacheSession(
-                            address = address,
-                            success = session.completed,
-                            error = if (session.completed || status == BluetoothGatt.GATT_SUCCESS) 0 else status,
-                        )
+                    // Refresh is the only operation on this temporary link. Release
+                    // it before replying so a reconnect cannot race its teardown.
+                    when {
+                        status != BluetoothGatt.GATT_SUCCESS -> finishClearCacheSession(address, status)
+                        newState == BluetoothProfile.STATE_CONNECTED -> {
+                            val error = if (invokeRefresh(gatt)) 0 else ERROR_OPERATION_FAILED
+                            finishClearCacheSession(address, error)
+                        }
+                        newState == BluetoothProfile.STATE_DISCONNECTED ->
+                            finishClearCacheSession(address, ERROR_OPERATION_FAILED)
                     }
                 }
             }
@@ -685,32 +693,45 @@ class BluetoothGattProxyManager internal constructor(
         val gatt = try {
             device.connectGattCompat(callback)
         } catch (securityException: SecurityException) {
-            emit(Event.DeviceClearCache(address = address, success = false, error = ERROR_PERMISSION_DENIED))
+            emit(Event.DeviceClearCache(client = client, address = address, success = false, error = ERROR_PERMISSION_DENIED))
             onError("Clear cache connection permission denied for ${device.address}: ${securityException.message}")
-            null
+            return
         } catch (throwable: Throwable) {
             onError("Clear cache connection failed for ${device.address}: ${throwable.message}")
             null
         }
 
         if (gatt == null) {
-            emit(Event.DeviceClearCache(address = address, success = false, error = ERROR_OPERATION_FAILED))
+            emit(Event.DeviceClearCache(client = client, address = address, success = false, error = ERROR_OPERATION_FAILED))
             return
         }
 
-        val session = ClearCacheSession(gatt = gatt)
+        val session = ClearCacheSession(client, gatt)
         val timeout = Runnable {
             runOnMain {
-                val pending = pendingClearCacheSessions[address] ?: return@runOnMain
-                if (pending.completed) {
-                    return@runOnMain
-                }
-                finishClearCacheSession(address = address, success = false, error = ERROR_OPERATION_FAILED)
+                if (pendingClearCacheSessions[address] !== session) return@runOnMain
+                finishClearCacheSession(address, ERROR_OPERATION_FAILED)
             }
         }
         session.timeout = timeout
         pendingClearCacheSessions[address] = session
+        publishAllocationIfChanged()
         mainHandler.postDelayed(timeout, CLEAR_CACHE_TIMEOUT_MS)
+    }
+
+    /** Android may drop links without a disconnect callback when Bluetooth is turned off. */
+    internal fun onBluetoothDisabled() {
+        runOnMain {
+            if (stopped) return@runOnMain
+            pendingConnects.addresses.toList().forEach { address ->
+                pendingConnects.cancel(address)
+                emitDisconnected(address, ERROR_NOT_CONNECTED)
+                releasePendingConnect(address)
+            }
+            connections.values.toList().forEach { closeConnection(it, ERROR_NOT_CONNECTED) }
+            pendingClearCacheSessions.keys.toList().forEach { finishClearCacheSession(it, ERROR_NOT_CONNECTED) }
+            pendingBondActions.keys.toList().forEach { failPendingBond(it, ERROR_NOT_CONNECTED) }
+        }
     }
 
     fun stop() {
@@ -723,8 +744,6 @@ class BluetoothGattProxyManager internal constructor(
             val existing = connections.values.toList()
             connections.clear()
             offeredHandleTables.clear()
-            updateAllocatedSnapshot()
-
             existing.forEach { connection ->
                 cancelConnectionTimeouts(connection)
                 disconnectGattQuietly(connection.gatt, connection.macAddress)
@@ -737,6 +756,7 @@ class BluetoothGattProxyManager internal constructor(
 
             val cacheSessions = pendingClearCacheSessions.values.toList()
             pendingClearCacheSessions.clear()
+            updateAllocatedSnapshot()
             cacheSessions.forEach { session ->
                 session.timeout?.let(mainHandler::removeCallbacks)
                 disconnectGattQuietly(session.gatt, "clear-cache")
@@ -777,7 +797,8 @@ class BluetoothGattProxyManager internal constructor(
     }
 
     private fun updateAllocatedSnapshot() {
-        allocatedSnapshot = connections.keys.toList() + pendingConnects.addresses
+        allocatedSnapshot = connections.keys.toList() + pendingConnects.addresses + pendingClearCacheSessions.keys
+        linkOwners.retainAllocated(allocatedSnapshot)
     }
 
     private fun publishAllocationIfChanged() {
@@ -786,13 +807,13 @@ class BluetoothGattProxyManager internal constructor(
         if (previous != allocatedSnapshot) emitConnectionsChanged()
     }
 
-    private fun ensureServiceCache(connection: Connection, requestHandle: Int): Boolean {
+    private fun ensureServiceCache(connection: Connection, requestHandle: Int, replyTo: GattClient?): Boolean {
         if (connection.servicesLoaded && !connection.serviceRefreshRequired) {
-            return verifyHandleLayout(connection, requestHandle)
+            return verifyHandleLayout(connection, requestHandle, replyTo)
         }
 
         if (connection.serviceRefreshRequired) {
-            emit(Event.GattError(address = connection.address, handle = requestHandle, error = ERROR_BUSY))
+            reportGattError(connection.address, requestHandle, ERROR_BUSY, replyTo)
             logInfo("GATT operation waiting for post-pair service refresh on ${connection.macAddress}")
             return false
         }
@@ -800,10 +821,10 @@ class BluetoothGattProxyManager internal constructor(
         if (connection.serviceCachePolicy.allowsPlatformCache &&
             tryPopulateServiceCacheFromPlatform(connection, "platform cache")
         ) {
-            return verifyHandleLayout(connection, requestHandle)
+            return verifyHandleLayout(connection, requestHandle, replyTo)
         }
 
-        emit(Event.GattError(address = connection.address, handle = requestHandle, error = ERROR_INVALID_HANDLE))
+        reportGattError(connection.address, requestHandle, ERROR_INVALID_HANDLE, replyTo)
         return false
     }
 
@@ -811,17 +832,18 @@ class BluetoothGattProxyManager internal constructor(
         connection.serviceCachePolicy == GattServiceCachePolicy.LEGACY ||
             (connection.readyGate.isReady && connection.handlesVerified)
 
-    private fun verifyHandleLayout(connection: Connection, handle: Int): Boolean {
+    private fun verifyHandleLayout(connection: Connection, handle: Int, replyTo: GattClient?): Boolean {
         if (canUseHandleLayout(connection)) {
             return true
         }
         logInfo("GATT handle $handle rejected for ${connection.macAddress}: request the current service table")
-        emit(Event.GattError(address = connection.address, handle = handle, error = ERROR_INVALID_HANDLE))
+        reportGattError(connection.address, handle, ERROR_INVALID_HANDLE, replyTo)
         return false
     }
 
     private fun emitServices(connection: Connection) {
-        connection.emitServicesAfterMtu = false
+        val recipients = connection.requests.takeServiceRequesters()
+        if (recipients.isEmpty()) return
         connection.handleTable?.let { table ->
             offeredHandleTables.remove(connection.address)
             offeredHandleTables[connection.address] = table
@@ -835,19 +857,22 @@ class BluetoothGattProxyManager internal constructor(
             Event.GattServicesComplete(
                 address = connection.address,
                 services = connection.services.toList(),
+                recipients = recipients,
             )
         )
     }
 
-    private fun deferServicesUntilInitialMtu(connection: Connection, source: String) {
-        connection.emitServicesAfterMtu = true
-        logInfo(
-            "GATT services ready for ${connection.macAddress} from $source; " +
-                "waiting for initial MTU gate before emitting",
-        )
+    private fun rejectBusyOperation(connection: Connection, operation: PendingOperation) {
+        if (operation.client != null) {
+            reportGattError(connection.address, operation.errorHandle, ERROR_BUSY, operation.replyTo)
+        }
     }
 
     private fun enqueueOperation(connection: Connection, operation: PendingOperation) {
+        if (connection.pendingOperations.size >= MAX_PENDING_OPERATIONS) {
+            rejectBusyOperation(connection, operation)
+            return
+        }
         connection.pendingOperations.addLast(operation)
         pumpOperationQueue(connection)
     }
@@ -860,7 +885,7 @@ class BluetoothGattProxyManager internal constructor(
         connection.pendingServiceDiscoveryReason = reason
         val cacheModeLabel = connection.serviceCachePolicy.logLabel
         val mtuGateLabel = if (connection.mtuNegotiationPending) "pending" else "open"
-        val inFlight = connection.inFlightOperation
+        val inFlight = connection.operation.current
         if (inFlight is PendingOperation.DiscoverServices) {
             if (connection.discardNextServiceDiscoveryResult) {
                 connection.rediscoverServicesWhenIdle = true
@@ -889,7 +914,7 @@ class BluetoothGattProxyManager internal constructor(
     }
 
     private fun pumpOperationQueue(connection: Connection) {
-        if (connection.state != ConnectionState.CONNECTED || connection.inFlightOperation != null) {
+        if (connection.state != ConnectionState.CONNECTED || connection.operation.current != null) {
             return
         }
 
@@ -902,7 +927,15 @@ class BluetoothGattProxyManager internal constructor(
         } else {
             connection.pendingOperations.removeFirst()
         } ?: return
-        connection.inFlightOperation = operation
+        connection.operation.begin(operation) {
+            if (connections[connection.address] !== connection || connection.state != ConnectionState.CONNECTED) {
+                return@begin
+            }
+            // Android cannot correlate a late result with a newer operation on the same handle.
+            // Retire the stale link so the client can reconnect on a fresh BluetoothGatt.
+            logInfo("GATT operation timed out for ${connection.macAddress}, handle=${operation.errorHandle}")
+            closeConnection(connection, ERROR_OPERATION_FAILED)
+        }
 
         if (!hasConnectPermission()) {
             failOperation(connection, operation.errorHandle, ERROR_PERMISSION_DENIED)
@@ -948,6 +981,18 @@ class BluetoothGattProxyManager internal constructor(
                 }
 
                 is PendingOperation.WriteDescriptor -> {
+                    // V3 clients write the descriptor separately from local notification registration.
+                    // One departing subscriber must not turn off the peripheral for another.
+                    if (operation.descriptor.uuid == CLIENT_CHARACTERISTIC_CONFIG_UUID &&
+                        operation.data.contentEquals(BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE)
+                    ) {
+                        val handle = operation.descriptor.characteristic?.let { resolveCharacteristicHandle(connection, it) }
+                        if (handle != null && connection.requests.hasOtherSubscriber(handle, operation.client)) {
+                            emit(Event.GattWrite(connection.address, operation.handle, operation.client))
+                            completeOperation(connection)
+                            return
+                        }
+                    }
                     writeDescriptorCompat(
                         gatt = connection.gatt,
                         descriptor = operation.descriptor,
@@ -955,48 +1000,20 @@ class BluetoothGattProxyManager internal constructor(
                     )
                 }
 
-                is PendingOperation.Notify -> {
-                    val cccdValue = when {
-                        operation.enable && characteristicSupportsIndication(operation.characteristic) ->
-                            BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
-                        operation.enable -> BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                        else -> BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
-                    }
-                    val notifyMode = when {
-                        cccdValue.contentEquals(BluetoothGattDescriptor.ENABLE_INDICATION_VALUE) -> "indication"
-                        operation.enable -> "notification"
-                        else -> "disable"
-                    }
-                    logInfo(
-                        "GATT ${if (operation.enable) "enable" else "disable"} notify start for ${connection.macAddress}: " +
-                            "handle=${operation.handle}, uuid=${operation.characteristic.uuid}, mode=$notifyMode",
-                    )
-                    val subscribed = connection.gatt.setCharacteristicNotification(
-                        operation.characteristic,
-                        operation.enable,
-                    )
-                    if (!subscribed) {
-                        logInfo("GATT setCharacteristicNotification returned false for ${connection.macAddress}: handle=${operation.handle}")
-                        false
-                    } else if (connection.serviceCachePolicy.clientWritesCccd) {
-                        true
-                    } else {
-                        writeDescriptorCompat(
-                            gatt = connection.gatt,
-                            descriptor = operation.clientConfigDescriptor,
-                            data = cccdValue,
-                        )
-                    }
-                }
-
                 is PendingOperation.NotifyHandle -> {
                     val characteristic = resolveCharacteristicForQueuedNotify(connection, operation) ?: return
+                    if (connection.requests.hasOtherSubscriber(operation.handle, operation.client)) {
+                        // Local registration is shared. Keep it enabled for the other subscriber.
+                        finishNotify(connection, operation)
+                        return
+                    }
                     val clientConfigDescriptor = characteristic.getDescriptor(CLIENT_CHARACTERISTIC_CONFIG_UUID)
                     if (clientConfigDescriptor == null) {
                         failOperation(connection, operation.handle, ERROR_INVALID_HANDLE)
                         return
                     }
 
+                    operation.descriptor = clientConfigDescriptor
                     logInfo(
                         "GATT notify request for ${connection.macAddress}: " +
                             "handle=${operation.handle}, uuid=${characteristic.uuid}, enable=${operation.enable}, " +
@@ -1050,26 +1067,24 @@ class BluetoothGattProxyManager internal constructor(
             return
         }
 
-        if (operation is PendingOperation.WriteCharacteristic && !operation.withResponse) {
-            emit(Event.GattWrite(connection.address, operation.handle))
-            completeOperation(connection)
-        }
-
-        val notifyHandle = when (operation) {
-            is PendingOperation.Notify -> operation.handle
-            is PendingOperation.NotifyHandle -> operation.handle
-            else -> null
-        }
-        // The client writes the CCCD next, so the notify request is done once it is registered.
-        if (notifyHandle != null && connection.serviceCachePolicy.clientWritesCccd) {
-            logInfo("GATT notify registered for ${connection.macAddress}: handle=$notifyHandle; client writes CCCD")
-            emit(Event.GattNotify(connection.address, notifyHandle))
-            completeOperation(connection)
+        // WRITE_TYPE_NO_RESPONSE skips the peripheral's ATT response. Android still
+        // reports local completion via onCharacteristicWrite before it accepts the next write.
+        // V3 clients write the CCCD themselves after local notification registration.
+        if (operation is PendingOperation.NotifyHandle && connection.serviceCachePolicy.clientWritesCccd) {
+            finishNotify(connection, operation)
         }
     }
 
+    private fun finishNotify(connection: Connection, operation: PendingOperation.NotifyHandle) {
+        if (linkOwners.owns(connection.address, operation.client)) {
+            connection.requests.setSubscribed(operation.handle, operation.client, operation.enable)
+            emit(Event.GattNotify(connection.address, operation.handle, operation.client))
+        }
+        completeOperation(connection)
+    }
+
     private fun completeOperation(connection: Connection) {
-        connection.inFlightOperation = null
+        connection.operation.finish()
         if (connection.rediscoverServicesWhenIdle && connection.pendingOperations.none { it is PendingOperation.DiscoverServices }) {
             connection.rediscoverServicesWhenIdle = false
             requestServiceDiscovery(connection, "post-bond rediscovery")
@@ -1079,22 +1094,32 @@ class BluetoothGattProxyManager internal constructor(
     }
 
     private fun failOperation(connection: Connection, handle: Int, error: Int) {
-        val failedOperation = connection.inFlightOperation
-        connection.inFlightOperation = null
-        if (failedOperation is PendingOperation.DiscoverServices && connection.emitPairingSuccessAfterDiscovery) {
-            connection.emitPairingSuccessAfterDiscovery = false
-            emit(Event.DevicePairing(address = connection.address, paired = false, error = error))
-            logInfo("GATT pair follow-up discovery failed for ${connection.macAddress}: error=$error")
+        val failedOperation = connection.operation.current
+        connection.operation.finish()
+        if (failedOperation is PendingOperation.DiscoverServices) {
+            connection.pairingClient?.let { client ->
+                connection.pairingClient = null
+                emit(Event.DevicePairing(connection.address, false, error, client))
+            }
+            if (!connection.readyGate.isReady) {
+                logInfo("GATT setup discovery failed for ${connection.macAddress}: error=$error")
+                closeConnection(connection, error)
+                return
+            }
+            for (client in connection.requests.takeServiceRequesters()) {
+                emit(Event.GattError(connection.address, 0, error, client))
+            }
+            // These requests were queued behind discovery. Replaying a notify with no
+            // service table would immediately start the same failed discovery again.
+            val pending = connection.pendingOperations.iterator()
+            while (pending.hasNext()) {
+                val operation = pending.next() as? PendingOperation.NotifyHandle ?: continue
+                pending.remove()
+                emit(Event.GattError(connection.address, operation.handle, error, operation.client))
+            }
+        } else {
+            failedOperation?.let { reportGattError(connection.address, handle, error, it.replyTo) }
         }
-        if (failedOperation is PendingOperation.DiscoverServices && !connection.readyGate.isReady) {
-            logInfo(
-                "GATT connection setup failed for ${connection.macAddress} " +
-                    "during service discovery: error=$error",
-            )
-            closeConnection(connection, error)
-            return
-        }
-        emit(Event.GattError(connection.address, handle, error))
         if (connection.rediscoverServicesWhenIdle && connection.pendingOperations.none { it is PendingOperation.DiscoverServices }) {
             connection.rediscoverServicesWhenIdle = false
             requestServiceDiscovery(connection, "post-bond rediscovery after discovery failure")
@@ -1118,7 +1143,7 @@ class BluetoothGattProxyManager internal constructor(
             ) {
                 // Continue with the newly loaded cache.
             } else {
-                connection.inFlightOperation = null
+                connection.operation.finish()
                 connection.pendingOperations.addFirst(operation)
                 requestServiceDiscovery(connection, "notify handle=${operation.handle} cache miss")
                 return null
@@ -1138,23 +1163,28 @@ class BluetoothGattProxyManager internal constructor(
         return characteristic
     }
 
-    private fun connectDevice(address: Long, serviceCachePolicy: GattServiceCachePolicy) {
-        if (address in pendingConnects.addresses) return
+    private fun connectDevice(address: Long, serviceCachePolicy: GattServiceCachePolicy, client: GattClient) {
         val existing = connections[address]
-        if (existing != null) {
-            when (existing.state) {
-                ConnectionState.CONNECTING -> return
-                ConnectionState.CONNECTED -> {
-                    if (existing.readyGate.isReady) emitConnectionReady(existing)
-                    return
-                }
-                ConnectionState.DISCONNECTING -> closeConnection(existing, ERROR_OPERATION_FAILED)
+        if (existing?.state == ConnectionState.DISCONNECTING) {
+            // Finish the previous claim before the new client can receive events for this address.
+            closeConnection(existing, ERROR_OPERATION_FAILED)
+        } else if (existing != null || address in pendingConnects.addresses) {
+            linkOwners.claim(address, client)
+            if (existing?.state == ConnectionState.CONNECTED && existing.readyGate.isReady) {
+                emitConnectionReady(existing, setOf(client))
             }
-        }
-        if (connections.size + pendingConnects.addresses.size >= maxConnections) {
-            emit(Event.DeviceConnection(address = address, connected = false, mtu = 0, error = ERROR_NO_RESOURCES))
             return
         }
+        if (address in pendingClearCacheSessions) {
+            emitDisconnected(address, ERROR_BUSY, setOf(client), linkReleased = false)
+            return
+        }
+        if (allocatedSnapshot.size >= maxConnections) {
+            emitDisconnected(address, ERROR_NO_RESOURCES, setOf(client), linkReleased = false)
+            return
+        }
+        // The reservation and even a synchronous start failure belong to this requester.
+        linkOwners.claim(address, client)
         if (scanPause.pauseBeforeConnect()) {
             startConnectionLater(ConnectScanPause.PAUSE_BEFORE_CONNECT_MS, address, serviceCachePolicy)
         } else {
@@ -1169,7 +1199,7 @@ class BluetoothGattProxyManager internal constructor(
         if (scheduled) {
             publishAllocationIfChanged()
         } else {
-            emit(Event.DeviceConnection(address = address, connected = false, mtu = 0, error = ERROR_OPERATION_FAILED))
+            emitDisconnected(address, ERROR_OPERATION_FAILED)
             releasePendingConnect(address)
         }
     }
@@ -1183,18 +1213,11 @@ class BluetoothGattProxyManager internal constructor(
     private fun startConnection(address: Long, serviceCachePolicy: GattServiceCachePolicy) {
         if (stopped) return
         fun fail(error: Int) {
-            emit(Event.DeviceConnection(address = address, connected = false, mtu = 0, error = error))
+            emitDisconnected(address, error)
             releasePendingConnect(address)
         }
 
-        if (!hasConnectPermission()) {
-            return fail(ERROR_PERMISSION_DENIED)
-        }
-
-        val localAdapter = adapter
-        if (localAdapter == null || !localAdapter.isEnabled) {
-            return fail(ERROR_NOT_CONNECTED)
-        }
+        val localAdapter = enabledAdapterOrFail { return fail(it) }
 
         val macAddress = ProxyIdentity.longToMac(address)
         val cacheModeLabel = serviceCachePolicy.logLabel
@@ -1222,26 +1245,47 @@ class BluetoothGattProxyManager internal constructor(
             serviceCachePolicy = serviceCachePolicy,
             state = ConnectionState.CONNECTING,
             mtu = DEFAULT_MTU,
-            disconnectWatchdog = DisconnectWatchdog(
-                timeoutMs = DISCONNECT_TIMEOUT_MS,
-                postDelayed = { callback, delayMs -> mainHandler.postDelayed(callback, delayMs) },
-                removeCallback = mainHandler::removeCallbacks,
-            ),
+            disconnectWatchdog = watchdog(DISCONNECT_TIMEOUT_MS),
+            operation = GattOperationSlot(watchdog(OPERATION_TIMEOUT_MS)),
             lastOfferedHandleTable = offeredHandleTables[address],
         )
         scheduleConnectTimeout(connections.getValue(address))
         publishAllocationIfChanged()
     }
 
+    private fun watchdog(timeoutMs: Long) = DisconnectWatchdog(
+        timeoutMs = timeoutMs,
+        postDelayed = { callback, delayMs -> mainHandler.postDelayed(callback, delayMs) },
+        removeCallback = mainHandler::removeCallbacks,
+    )
+
+    private fun Connection.detach(client: GattClient) {
+        if (pairingClient === client) pairingClient = null
+        if (operation.current?.client === client) operation.detach()
+        requests.detach(client)
+        pendingOperations.removeAll { it.client === client }
+    }
+
+    private fun requestDisconnect(address: Long, client: GattClient) {
+        connections[address]?.detach(client)
+        if (linkOwners.requestDisconnect(address, client)) {
+            disconnectDevice(address)
+        } else {
+            // A shared link stays up. Acknowledge only this session, including repeated requests.
+            val error = if (address in allocatedSnapshot) 0 else ERROR_NOT_CONNECTED
+            emitDisconnected(address, error, setOf(client), linkReleased = false)
+        }
+    }
+
     private fun disconnectDevice(address: Long) {
         if (pendingConnects.cancel(address)) {
-            emit(Event.DeviceConnection(address = address, connected = false, mtu = 0, error = 0))
+            emitDisconnected(address, 0)
             releasePendingConnect(address)
             return
         }
         val connection = connections[address]
         if (connection == null) {
-            emit(Event.DeviceConnection(address = address, connected = false, mtu = 0, error = ERROR_NOT_CONNECTED))
+            emitDisconnected(address, ERROR_NOT_CONNECTED)
             return
         }
         if (!hasConnectPermission()) {
@@ -1277,6 +1321,7 @@ class BluetoothGattProxyManager internal constructor(
             closeGattQuietly(connection.gatt, "stale ${connection.macAddress}")
             return
         }
+        val recipients = linkOwners.recipients(connection.address)
         connections.remove(connection.address)
         connectRetries.reset(connection.address)
         updateAllocatedSnapshot()
@@ -1284,15 +1329,15 @@ class BluetoothGattProxyManager internal constructor(
         cancelConnectionTimeouts(connection)
         closeGattQuietly(connection.gatt, connection.macAddress)
 
-        connection.inFlightOperation = null
         connection.pendingOperations.clear()
 
-        if (connection.emitPairingSuccessAfterDiscovery) {
-            connection.emitPairingSuccessAfterDiscovery = false
-            emit(Event.DevicePairing(address = connection.address, paired = false, error = error))
+        connection.pairingClient?.let { client ->
+            // Even a clean disconnect interrupted the authenticated service lookup.
+            val pairingError = if (error == 0) ERROR_OPERATION_FAILED else error
+            emit(Event.DevicePairing(connection.address, false, pairingError, client))
         }
 
-        emit(Event.DeviceConnection(address = connection.address, connected = false, mtu = 0, error = error))
+        emitDisconnected(connection.address, error, recipients)
         emitConnectionsChanged()
         resumeScanIfNoneConnecting()
     }
@@ -1300,6 +1345,7 @@ class BluetoothGattProxyManager internal constructor(
     private fun cancelConnectionTimeouts(connection: Connection) {
         cancelConnectTimeout(connection)
         connection.disconnectWatchdog.cancel()
+        connection.operation.finish()
         connection.mtuNegotiationTimeout?.let(mainHandler::removeCallbacks)
         connection.mtuNegotiationTimeout = null
         connection.mtuNegotiationPending = false
@@ -1337,6 +1383,9 @@ class BluetoothGattProxyManager internal constructor(
     private fun preparePostBondServiceRefresh(connection: Connection) {
         val queuedCount = connection.pendingOperations.size
         if (queuedCount > 0) {
+            for (operation in connection.pendingOperations) {
+                rejectBusyOperation(connection, operation)
+            }
             connection.pendingOperations.clear()
             logInfo("GATT dropped $queuedCount queued operation(s) for ${connection.macAddress} after bond completion")
         }
@@ -1345,7 +1394,7 @@ class BluetoothGattProxyManager internal constructor(
         connection.discardNextServiceDiscoveryResult = false
         clearServiceCache(connection)
 
-        if (connection.inFlightOperation is PendingOperation.DiscoverServices) {
+        if (connection.operation.current is PendingOperation.DiscoverServices) {
             connection.discardNextServiceDiscoveryResult = true
             connection.rediscoverServicesWhenIdle = true
             logInfo("GATT bond completed for ${connection.macAddress}; waiting for in-flight discovery to finish before authenticated rediscovery")
@@ -1423,16 +1472,37 @@ class BluetoothGattProxyManager internal constructor(
         logInfo(
             "GATT initial MTU gate opened for ${connection.macAddress}: " +
                 "reason=$releaseReason, mtu=${connection.mtu}, queued_ops=${connection.pendingOperations.size}, " +
-                "emit_services=${connection.emitServicesAfterMtu}",
+                "emit_services=${connection.requests.hasServiceRequesters}",
         )
-        if (connection.emitServicesAfterMtu && connection.servicesLoaded && !connection.serviceRefreshRequired) {
+        if (connection.requests.hasServiceRequesters && connection.servicesLoaded && !connection.serviceRefreshRequired) {
             logInfo("GATT emitting deferred services for ${connection.macAddress} after initial MTU gate opened")
             emitServices(connection)
         }
         pumpOperationQueue(connection)
     }
 
-    private fun emitConnectionReady(connection: Connection) {
+    private fun emitDisconnected(
+        address: Long,
+        error: Int,
+        recipients: Set<GattClient> = linkOwners.recipients(address),
+        linkReleased: Boolean = true,
+    ) {
+        emit(
+            Event.DeviceConnection(
+                address = address,
+                connected = false,
+                mtu = 0,
+                error = error,
+                recipients = recipients,
+                linkReleased = linkReleased,
+            ),
+        )
+    }
+
+    private fun emitConnectionReady(
+        connection: Connection,
+        recipients: Set<GattClient> = linkOwners.recipients(connection.address),
+    ) {
         cancelConnectTimeout(connection)
         emit(
             Event.DeviceConnection(
@@ -1440,6 +1510,7 @@ class BluetoothGattProxyManager internal constructor(
                 connected = true,
                 mtu = connection.mtu,
                 error = 0,
+                recipients = recipients,
             )
         )
     }
@@ -1641,11 +1712,17 @@ class BluetoothGattProxyManager internal constructor(
                         return@runOnMain
                     }
 
-                    val inFlight = connection.inFlightOperation
+                    val inFlight = connection.operation.current
                     if (inFlight !is PendingOperation.DiscoverServices) {
                         return@runOnMain
                     }
 
+                    if (connection.discardNextServiceDiscoveryResult) {
+                        connection.discardNextServiceDiscoveryResult = false
+                        logInfo("GATT discarded pre-bond discovery result for ${connection.macAddress}")
+                        completeOperation(connection)
+                        return@runOnMain
+                    }
                     if (status != BluetoothGatt.GATT_SUCCESS) {
                         failOperation(connection, 0, status)
                         return@runOnMain
@@ -1653,12 +1730,6 @@ class BluetoothGattProxyManager internal constructor(
 
                     val services = getGattServicesOrNull(connection) ?: run {
                         failOperation(connection, 0, ERROR_PERMISSION_DENIED)
-                        return@runOnMain
-                    }
-                    if (connection.discardNextServiceDiscoveryResult) {
-                        connection.discardNextServiceDiscoveryResult = false
-                        logInfo("GATT discarded pre-bond discovery result for ${connection.macAddress}")
-                        completeOperation(connection)
                         return@runOnMain
                     }
                     if (services.isEmpty() && !connection.readyGate.isReady) {
@@ -1680,13 +1751,12 @@ class BluetoothGattProxyManager internal constructor(
                         )
                         emitConnectionReady(connection)
                     }
-                    if (connection.emitPairingSuccessAfterDiscovery) {
-                        connection.emitPairingSuccessAfterDiscovery = false
-                        emit(Event.DevicePairing(address = address, paired = true, error = 0))
+                    connection.pairingClient?.let { client ->
+                        connection.pairingClient = null
+                        emit(Event.DevicePairing(address, true, 0, client))
                         logInfo("GATT services ready after pair for ${connection.macAddress}")
                     }
-                    if (connection.emitServicesAfterDiscovery) {
-                        connection.emitServicesAfterDiscovery = false
+                    if (connection.requests.hasServiceRequesters) {
                         emitServices(connection)
                     }
                     completeOperation(connection)
@@ -1698,17 +1768,15 @@ class BluetoothGattProxyManager internal constructor(
                 gatt: BluetoothGatt,
                 characteristic: BluetoothGattCharacteristic,
                 status: Int,
-            ) {
-                handleCharacteristicRead(gatt, characteristicValueLegacy(characteristic), status)
-            }
+            ) = onCharacteristicRead(gatt, characteristic, characteristicValueLegacy(characteristic), status)
 
             override fun onCharacteristicRead(
                 gatt: BluetoothGatt,
                 characteristic: BluetoothGattCharacteristic,
                 value: ByteArray,
                 status: Int,
-            ) {
-                handleCharacteristicRead(gatt, value, status)
+            ) = handleResult(gatt, status, value.copyOf()) {
+                it is PendingOperation.ReadCharacteristic && it.characteristic.matches(characteristic)
             }
 
             @Deprecated("Used for the legacy callback on API 21–32.")
@@ -1716,90 +1784,64 @@ class BluetoothGattProxyManager internal constructor(
                 gatt: BluetoothGatt,
                 descriptor: BluetoothGattDescriptor,
                 status: Int,
-            ) {
-                handleDescriptorRead(gatt, descriptorValueLegacy(descriptor), status)
-            }
+            ) = onDescriptorRead(gatt, descriptor, status, descriptorValueLegacy(descriptor))
 
             override fun onDescriptorRead(
                 gatt: BluetoothGatt,
                 descriptor: BluetoothGattDescriptor,
                 status: Int,
                 value: ByteArray,
-            ) {
-                handleDescriptorRead(gatt, value, status)
+            ) = handleResult(gatt, status, value.copyOf()) {
+                it is PendingOperation.ReadDescriptor && it.descriptor.matches(descriptor)
             }
 
             override fun onCharacteristicWrite(
                 gatt: BluetoothGatt,
-                ignoredCharacteristic: BluetoothGattCharacteristic,
+                characteristic: BluetoothGattCharacteristic,
                 status: Int,
-            ) {
-                runOnMain {
-                    val connection = connections[address] ?: return@runOnMain
-                    if (connection.gatt != gatt) {
-                        return@runOnMain
-                    }
-
-                    val inFlight = connection.inFlightOperation as? PendingOperation.WriteCharacteristic ?: return@runOnMain
-                    if (status == BluetoothGatt.GATT_SUCCESS) {
-                        emit(Event.GattWrite(address = address, handle = inFlight.handle))
-                        completeOperation(connection)
-                    } else {
-                        failOperation(connection, inFlight.handle, status)
-                    }
-                }
+            ) = handleResult(gatt, status) {
+                it is PendingOperation.WriteCharacteristic && it.characteristic.matches(characteristic)
             }
 
             override fun onDescriptorWrite(
                 gatt: BluetoothGatt,
-                ignoredDescriptor: BluetoothGattDescriptor,
+                descriptor: BluetoothGattDescriptor,
                 status: Int,
+            ) = handleResult(gatt, status) {
+                when (it) {
+                    is PendingOperation.WriteDescriptor -> it.descriptor.matches(descriptor)
+                    is PendingOperation.NotifyHandle -> it.descriptor?.matches(descriptor) == true
+                    else -> false
+                }
+            }
+
+            private fun handleResult(
+                gatt: BluetoothGatt,
+                status: Int,
+                value: ByteArray? = null,
+                matches: (PendingOperation) -> Boolean,
             ) {
                 runOnMain {
                     val connection = connections[address] ?: return@runOnMain
-                    if (connection.gatt != gatt) {
-                        return@runOnMain
-                    }
-
-                    when (val inFlight = connection.inFlightOperation) {
-                        is PendingOperation.WriteDescriptor -> {
-                            if (status == BluetoothGatt.GATT_SUCCESS) {
-                                emit(Event.GattWrite(address = address, handle = inFlight.handle))
-                                completeOperation(connection)
+                    if (connection.gatt !== gatt || connection.state != ConnectionState.CONNECTED) return@runOnMain
+                    val slot = connection.operation
+                    val operation = slot.current ?: return@runOnMain
+                    if (!matches(operation)) return@runOnMain
+                    val client = operation.replyTo
+                    when {
+                        slot.detached -> completeOperation(connection)
+                        status != BluetoothGatt.GATT_SUCCESS -> failOperation(connection, operation.errorHandle, status)
+                        client == null -> completeOperation(connection)
+                        operation is PendingOperation.NotifyHandle -> finishNotify(connection, operation)
+                        else -> {
+                            val handle = operation.errorHandle
+                            if (value == null) {
+                                emit(Event.GattWrite(address, handle, client))
                             } else {
-                                failOperation(connection, inFlight.handle, status)
+                                emit(Event.GattRead(address, handle, value, client))
                             }
+                            completeOperation(connection)
                         }
-
-                        is PendingOperation.Notify -> {
-                            if (status == BluetoothGatt.GATT_SUCCESS) {
-                                logInfo("GATT notify descriptor write complete for ${connection.macAddress}: handle=${inFlight.handle}")
-                                emit(Event.GattNotify(address = address, handle = inFlight.handle))
-                                completeOperation(connection)
-                            } else {
-                                logInfo(
-                                    "GATT notify descriptor write failed for ${connection.macAddress}: " +
-                                        "handle=${inFlight.handle}, status=$status",
-                                )
-                                failOperation(connection, inFlight.handle, status)
-                            }
-                        }
-
-                        is PendingOperation.NotifyHandle -> {
-                            if (status == BluetoothGatt.GATT_SUCCESS) {
-                                logInfo("GATT notify descriptor write complete for ${connection.macAddress}: handle=${inFlight.handle}")
-                                emit(Event.GattNotify(address = address, handle = inFlight.handle))
-                                completeOperation(connection)
-                            } else {
-                                logInfo(
-                                    "GATT notify descriptor write failed for ${connection.macAddress}: " +
-                                        "handle=${inFlight.handle}, status=$status",
-                                )
-                                failOperation(connection, inFlight.handle, status)
-                            }
-                        }
-
-                        else -> Unit
                     }
                 }
             }
@@ -1817,60 +1859,6 @@ class BluetoothGattProxyManager internal constructor(
                 handleCharacteristicChanged(gatt, characteristic, value)
             }
 
-            private fun handleCharacteristicRead(
-                gatt: BluetoothGatt,
-                value: ByteArray,
-                status: Int,
-            ) {
-                runOnMain {
-                    val connection = connections[address] ?: return@runOnMain
-                    if (connection.gatt != gatt) {
-                        return@runOnMain
-                    }
-
-                    val inFlight = connection.inFlightOperation as? PendingOperation.ReadCharacteristic ?: return@runOnMain
-                    if (status == BluetoothGatt.GATT_SUCCESS) {
-                        emit(
-                            Event.GattRead(
-                                address = address,
-                                handle = inFlight.handle,
-                                data = value.copyOf(),
-                            )
-                        )
-                        completeOperation(connection)
-                    } else {
-                        failOperation(connection, inFlight.handle, status)
-                    }
-                }
-            }
-
-            private fun handleDescriptorRead(
-                gatt: BluetoothGatt,
-                value: ByteArray,
-                status: Int,
-            ) {
-                runOnMain {
-                    val connection = connections[address] ?: return@runOnMain
-                    if (connection.gatt != gatt) {
-                        return@runOnMain
-                    }
-
-                    val inFlight = connection.inFlightOperation as? PendingOperation.ReadDescriptor ?: return@runOnMain
-                    if (status == BluetoothGatt.GATT_SUCCESS) {
-                        emit(
-                            Event.GattRead(
-                                address = address,
-                                handle = inFlight.handle,
-                                data = value.copyOf(),
-                            )
-                        )
-                        completeOperation(connection)
-                    } else {
-                        failOperation(connection, inFlight.handle, status)
-                    }
-                }
-            }
-
             private fun handleCharacteristicChanged(
                 gatt: BluetoothGatt,
                 characteristic: BluetoothGattCharacteristic,
@@ -1886,8 +1874,19 @@ class BluetoothGattProxyManager internal constructor(
                     }
                     val handle = resolveCharacteristicHandle(connection, characteristic) ?: return@runOnMain
 
+                    // A peripheral may send its first value before the descriptor write callback.
+                    val pending = connection.operation.current as? PendingOperation.NotifyHandle
+                    val recipients = if (pending != null && pending.enable && pending.handle == handle &&
+                        !connection.operation.detached && linkOwners.owns(address, pending.client)
+                    ) {
+                        connection.requests.notificationRecipients(handle) + pending.client
+                    } else {
+                        connection.requests.notificationRecipients(handle)
+                    }
+                    if (recipients.isEmpty()) return@runOnMain
                     emit(
                         Event.GattNotifyData(
+                            recipients = recipients,
                             address = address,
                             handle = handle,
                             data = value.copyOf(),
@@ -1905,6 +1904,17 @@ class BluetoothGattProxyManager internal constructor(
             Manifest.permission.BLUETOOTH_CONNECT,
         ) == PackageManager.PERMISSION_GRANTED
 
+    // Permission may be revoked between the permission check and the adapter query.
+    private inline fun enabledAdapterOrFail(fail: (Int) -> Nothing): BluetoothAdapter {
+        if (!hasConnectPermission()) fail(ERROR_PERMISSION_DENIED)
+        val local = try {
+            adapter?.takeIf { it.isEnabled }
+        } catch (_: SecurityException) {
+            fail(ERROR_PERMISSION_DENIED)
+        }
+        return local ?: fail(ERROR_NOT_CONNECTED)
+    }
+
     private fun resolveDevice(adapter: BluetoothAdapter, address: Long): BluetoothDevice? {
         if (!hasConnectPermission()) {
             return null
@@ -1913,14 +1923,19 @@ class BluetoothGattProxyManager internal constructor(
         return runCatching { lastSeenDevice(macAddress) ?: adapter.getRemoteDevice(macAddress) }.getOrNull()
     }
 
-    private fun registerBondReceiverIfNeeded() {
-        if (bondReceiverRegistered) {
-            return
-        }
-
+    private fun registerBondReceiverIfNeeded(): Boolean {
+        if (bondReceiverRegistered) return true
+        // Bluetooth can run under a separate privileged UID. Keep this exported
+        // receiver restricted to the system-protected bond state action.
         val filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
-        ContextCompat.registerReceiver(context, bondStateReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        try {
+            ContextCompat.registerReceiver(context, bondStateReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
+        } catch (error: RuntimeException) {
+            onError("Cannot register Bluetooth bond listener: ${error.message}")
+            return false
+        }
         bondReceiverRegistered = true
+        return true
     }
 
     private fun unregisterBondReceiverIfNeeded() {
@@ -1934,25 +1949,25 @@ class BluetoothGattProxyManager internal constructor(
     }
 
     private fun onBondStateChanged(address: Long, bondState: Int, previousBondState: Int) {
-        val action = pendingBondActions[address] ?: return
-
-        when (action) {
+        val request = pendingBondActions[address] ?: return
+        val client = request.client
+        when (request.action) {
             BondAction.PAIR -> {
                 if (bondState == BluetoothDevice.BOND_BONDED) {
                     pendingBondActions.remove(address)
                     clearBondTimeout(address)
                     val connection = connections[address]
                     if (connection != null && connection.state == ConnectionState.CONNECTED) {
-                        connection.emitPairingSuccessAfterDiscovery = true
+                        connection.pairingClient = client
                         logInfo("GATT bond state changed for ${connection.macAddress}: ${bondStateLabel(previousBondState)} -> ${bondStateLabel(bondState)}")
                         preparePostBondServiceRefresh(connection)
                     } else {
-                        emit(Event.DevicePairing(address = address, paired = true, error = 0))
+                        emit(Event.DevicePairing(client = client, address = address, paired = true, error = 0))
                     }
                 } else if (bondState == BluetoothDevice.BOND_NONE && previousBondState == BluetoothDevice.BOND_BONDING) {
                     pendingBondActions.remove(address)
                     clearBondTimeout(address)
-                    emit(Event.DevicePairing(address = address, paired = false, error = ERROR_OPERATION_FAILED))
+                    emit(Event.DevicePairing(client = client, address = address, paired = false, error = ERROR_OPERATION_FAILED))
                 }
             }
 
@@ -1960,32 +1975,35 @@ class BluetoothGattProxyManager internal constructor(
                 if (bondState == BluetoothDevice.BOND_NONE) {
                     pendingBondActions.remove(address)
                     clearBondTimeout(address)
-                    emit(Event.DeviceUnpairing(address = address, success = true, error = 0))
+                    emit(Event.DeviceUnpairing(client = client, address = address, success = true, error = 0))
                 } else if (bondState == BluetoothDevice.BOND_BONDED && previousBondState == BluetoothDevice.BOND_BONDED) {
                     pendingBondActions.remove(address)
                     clearBondTimeout(address)
-                    emit(Event.DeviceUnpairing(address = address, success = false, error = ERROR_OPERATION_FAILED))
+                    emit(Event.DeviceUnpairing(client = client, address = address, success = false, error = ERROR_OPERATION_FAILED))
                 }
             }
         }
     }
 
-    private fun scheduleBondTimeout(address: Long, action: BondAction) {
-        clearBondTimeout(address)
+    private fun startBondRequest(address: Long, request: BondRequest) {
+        pendingBondActions[address] = request
         val timeout = Runnable {
             runOnMain {
-                if (pendingBondActions.remove(address) == null) {
-                    return@runOnMain
-                }
-                clearBondTimeout(address)
-                when (action) {
-                    BondAction.PAIR -> emit(Event.DevicePairing(address = address, paired = false, error = ERROR_OPERATION_FAILED))
-                    BondAction.UNPAIR -> emit(Event.DeviceUnpairing(address = address, success = false, error = ERROR_OPERATION_FAILED))
-                }
+                if (pendingBondActions[address] !== request) return@runOnMain
+                failPendingBond(address, ERROR_OPERATION_FAILED)
             }
         }
         pendingBondTimeouts[address] = timeout
         mainHandler.postDelayed(timeout, BOND_TIMEOUT_MS)
+    }
+
+    private fun failPendingBond(address: Long, error: Int) {
+        val request = pendingBondActions.remove(address) ?: return
+        clearBondTimeout(address)
+        when (request.action) {
+            BondAction.PAIR -> emit(Event.DevicePairing(address, false, error, request.client))
+            BondAction.UNPAIR -> emit(Event.DeviceUnpairing(address, false, error, request.client))
+        }
     }
 
     private fun clearBondTimeout(address: Long) {
@@ -2028,6 +2046,15 @@ class BluetoothGattProxyManager internal constructor(
         logInfo("GATT exported service table for ${connection.macAddress}: $summary")
     }
 
+    private fun BluetoothGattCharacteristic.matches(other: BluetoothGattCharacteristic): Boolean =
+        this === other || (instanceId == other.instanceId && uuid == other.uuid)
+
+    private fun BluetoothGattDescriptor.matches(other: BluetoothGattDescriptor): Boolean {
+        if (this === other) return true
+        val parent = characteristic ?: return false
+        return uuid == other.uuid && parent.matches(other.characteristic ?: return false)
+    }
+
     private fun resolveCharacteristicHandle(
         connection: Connection,
         characteristic: BluetoothGattCharacteristic,
@@ -2035,8 +2062,7 @@ class BluetoothGattProxyManager internal constructor(
         connection.characteristicHandlesByCharacteristic[characteristic]?.let { return it }
 
         val resolved = connection.characteristicsByHandle.entries.firstOrNull { (_, cached) ->
-            cached === characteristic ||
-                (cached.uuid == characteristic.uuid && cached.instanceId == characteristic.instanceId)
+            cached.matches(characteristic)
         }?.key ?: return null
 
         connection.characteristicHandlesByCharacteristic[characteristic] = resolved
@@ -2070,15 +2096,17 @@ class BluetoothGattProxyManager internal constructor(
         }
     }
 
-    private fun finishClearCacheSession(address: Long, success: Boolean, error: Int) {
+    // A null error cancels a request whose client has left, without sending a late reply.
+    private fun finishClearCacheSession(address: Long, error: Int?) {
         val session = pendingClearCacheSessions.remove(address) ?: return
         session.timeout?.let(mainHandler::removeCallbacks)
 
         disconnectGattQuietly(session.gatt, "clear-cache $address")
         closeGattQuietly(session.gatt, "clear-cache $address")
 
-        if (!session.completed) {
-            emit(Event.DeviceClearCache(address = address, success = success, error = error))
+        publishAllocationIfChanged()
+        if (error != null) {
+            emit(Event.DeviceClearCache(address, error == 0, error, session.client))
         }
     }
 
@@ -2205,6 +2233,8 @@ class BluetoothGattProxyManager internal constructor(
         private const val CONNECT_TIMEOUT_MS = 10_000L
         private const val SERVICE_SETUP_TIMEOUT_MS = 30_000L
         private const val DISCONNECT_TIMEOUT_MS = 10_000L
+        private const val OPERATION_TIMEOUT_MS = 30_000L
+        private const val MAX_PENDING_OPERATIONS = 64
         private const val INITIAL_MTU_TIMEOUT_MS = 1_500L
         private const val BOND_TIMEOUT_MS = 15_000L
         private const val CLEAR_CACHE_TIMEOUT_MS = 12_000L

@@ -3,6 +3,9 @@ package com.zen3515.homeassistant_mobile_ble_proxy.proxy
 import com.google.protobuf.CodedInputStream
 import com.google.protobuf.CodedOutputStream
 import com.google.protobuf.WireFormat
+import com.google.protobuf.WireFormat.WIRETYPE_FIXED32 as FIXED32
+import com.google.protobuf.WireFormat.WIRETYPE_LENGTH_DELIMITED as BYTES
+import com.google.protobuf.WireFormat.WIRETYPE_VARINT as VARINT
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 
@@ -151,24 +154,13 @@ object EspHomeProtoCodec {
         val characteristics: List<GattCharacteristic>,
     )
 
-    fun canParse(payload: ByteArray): Boolean {
-        return runCatching {
-            val input = CodedInputStream.newInstance(payload)
-            while (!input.isAtEnd) {
-                val tag = input.readTag()
-                if (tag == 0) {
-                    break
-                }
-                if (!input.skipField(tag)) {
-                    break
-                }
-            }
-        }.isSuccess
+    fun canParse(payload: ByteArray): Boolean = parse(payload) { input, _, tag ->
+        input.skipField(tag)
     }
 
     fun parseScannerMode(payload: ByteArray): ScannerMode? {
         var modeValue = 0
-        val ok = parse(payload) { input, fieldNumber, tag ->
+        val ok = parse(payload, VARINT) { input, fieldNumber, tag ->
             when (fieldNumber) {
                 1 -> modeValue = input.readEnum()
                 else -> input.skipField(tag)
@@ -187,7 +179,7 @@ object EspHomeProtoCodec {
         var address = 0L
         var hasAddress = false
 
-        val ok = parse(payload) { input, fieldNumber, tag ->
+        val ok = parse(payload, VARINT) { input, fieldNumber, tag ->
             when (fieldNumber) {
                 1 -> {
                     address = input.readUInt64()
@@ -207,7 +199,7 @@ object EspHomeProtoCodec {
         var hasAddress = false
         var hasHandle = false
 
-        val ok = parse(payload) { input, fieldNumber, tag ->
+        val ok = parse(payload, VARINT, VARINT) { input, fieldNumber, tag ->
             when (fieldNumber) {
                 1 -> {
                     address = input.readUInt64()
@@ -234,7 +226,7 @@ object EspHomeProtoCodec {
         var hasAddressType = false
         var addressType = 0
 
-        val ok = parse(payload) { input, fieldNumber, tag ->
+        val ok = parse(payload, VARINT, VARINT, VARINT, VARINT) { input, fieldNumber, tag ->
             when (fieldNumber) {
                 1 -> {
                     address = input.readUInt64()
@@ -282,7 +274,7 @@ object EspHomeProtoCodec {
         var hasAddress = false
         var hasHandle = false
 
-        val ok = parse(payload) { input, fieldNumber, tag ->
+        val ok = parse(payload, VARINT, VARINT, VARINT, BYTES) { input, fieldNumber, tag ->
             when (fieldNumber) {
                 1 -> {
                     address = input.readUInt64()
@@ -319,7 +311,7 @@ object EspHomeProtoCodec {
         var hasAddress = false
         var hasHandle = false
 
-        val ok = parse(payload) { input, fieldNumber, tag ->
+        val ok = parse(payload, VARINT, VARINT, BYTES) { input, fieldNumber, tag ->
             when (fieldNumber) {
                 1 -> {
                     address = input.readUInt64()
@@ -354,7 +346,7 @@ object EspHomeProtoCodec {
         var hasAddress = false
         var hasHandle = false
 
-        val ok = parse(payload) { input, fieldNumber, tag ->
+        val ok = parse(payload, VARINT, VARINT, VARINT) { input, fieldNumber, tag ->
             when (fieldNumber) {
                 1 -> {
                     address = input.readUInt64()
@@ -387,14 +379,14 @@ object EspHomeProtoCodec {
         var hasKey = false
         val args = mutableListOf<ExecuteServiceArgument>()
 
-        val ok = parse(payload) { input, fieldNumber, tag ->
+        val ok = parse(payload, FIXED32, BYTES) { input, fieldNumber, tag ->
             when (fieldNumber) {
                 1 -> {
                     key = input.readFixed32()
                     hasKey = true
                 }
 
-                2 -> args += parseExecuteServiceArgument(input.readByteArray())
+                2 -> args += parseExecuteServiceArgument(input.readByteArray()) ?: return null
                 else -> input.skipField(tag)
             }
         }
@@ -402,7 +394,7 @@ object EspHomeProtoCodec {
         return if (ok && hasKey) ExecuteServiceRequestMsg(key, args) else null
     }
 
-    private fun parseExecuteServiceArgument(payload: ByteArray): ExecuteServiceArgument {
+    private fun parseExecuteServiceArgument(payload: ByteArray): ExecuteServiceArgument? {
         var bool = false
         var legacyInt = 0
         var float = 0f
@@ -413,7 +405,9 @@ object EspHomeProtoCodec {
         val floatArray = mutableListOf<Float>()
         val stringArray = mutableListOf<String>()
 
-        parse(payload) { input, fieldNumber, tag ->
+        val ok = parse(
+            payload, VARINT, VARINT, FIXED32, BYTES, VARINT, VARINT, VARINT, FIXED32, BYTES,
+        ) { input, fieldNumber, tag ->
             when (fieldNumber) {
                 1 -> bool = input.readBool()
                 2 -> legacyInt = input.readInt32()
@@ -428,6 +422,7 @@ object EspHomeProtoCodec {
             }
         }
 
+        if (!ok) return null
         return ExecuteServiceArgument(
             bool = bool,
             legacyInt = legacyInt,
@@ -448,7 +443,7 @@ object EspHomeProtoCodec {
         var latency = 0L
         var timeout = 0L
 
-        val ok = parse(payload) { input, fieldNumber, tag ->
+        val ok = parse(payload, VARINT, VARINT, VARINT, VARINT, VARINT) { input, fieldNumber, tag ->
             when (fieldNumber) {
                 1 -> address = input.readUInt64()
                 2 -> minInterval = Integer.toUnsignedLong(input.readUInt32())
@@ -512,6 +507,14 @@ object EspHomeProtoCodec {
         }
     }
 
+    fun encodeDeviceCapabilitiesResponse(bluetoothProxyFeatureFlags: Int, bluetoothMacAddress: String): ByteArray {
+        val bluetoothProxy = encode {
+            writeUInt32(1, bluetoothProxyFeatureFlags)
+            writeString(2, bluetoothMacAddress)
+        }
+        return encode { writeNestedMessage(1, bluetoothProxy) }
+    }
+
     fun encodeConnectionsFreeResponse(free: Int, limit: Int, allocated: List<Long> = emptyList()): ByteArray {
         return encode {
             writeUInt32(1, free)
@@ -525,11 +528,12 @@ object EspHomeProtoCodec {
     fun encodeScannerStateResponse(
         scannerState: RuntimeScannerState,
         mode: ScannerMode,
+        configuredMode: ScannerMode,
     ): ByteArray {
         return encode {
             writeEnum(1, scannerState.toProtoValue())
             writeEnum(2, mode.toProtoValue())
-            writeEnum(3, mode.toProtoValue())
+            writeEnum(3, configuredMode.toProtoValue())
         }
     }
 
@@ -770,6 +774,7 @@ object EspHomeProtoCodec {
 
     private inline fun parse(
         payload: ByteArray,
+        vararg wireTypes: Int,
         reader: (input: CodedInputStream, fieldNumber: Int, tag: Int) -> Unit,
     ): Boolean {
         return runCatching {
@@ -780,6 +785,12 @@ object EspHomeProtoCodec {
                     break
                 }
                 val fieldNumber = WireFormat.getTagFieldNumber(tag)
+                // Each request declares its known fields in field-number order.
+                // Skip unknown fields for forward compatibility, but never interpret a
+                // length prefix as a command, handle or scanner mode.
+                val wireType = WireFormat.getTagWireType(tag)
+                if (wireType == WireFormat.WIRETYPE_END_GROUP) return false
+                if (fieldNumber <= wireTypes.size && wireType != wireTypes[fieldNumber - 1]) return false
                 reader(input, fieldNumber, tag)
             }
         }.isSuccess

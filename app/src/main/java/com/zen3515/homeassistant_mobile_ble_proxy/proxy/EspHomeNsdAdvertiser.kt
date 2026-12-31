@@ -7,9 +7,11 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
+import android.os.SystemClock
 import androidx.core.content.getSystemService
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
+import java.io.IOException
 import java.net.DatagramPacket
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -38,7 +40,10 @@ class EspHomeNsdAdvertiser(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var announcerJob: Job? = null
     private var endpointRefreshJob: Job? = null
+    private var endpointRefreshAtMs = 0L
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val lostNetworks = mutableSetOf<Network>()
+    private val retries = MdnsRetry<SelectedEndpoint>()
     private var currentRegistration: AdvertisementRegistration? = null
     private var activeEndpoint: SelectedEndpoint? = null
     private var activeGoodbyePacket: ByteArray? = null
@@ -73,6 +78,8 @@ class EspHomeNsdAdvertiser(
         endpointRefreshJob?.cancel()
         endpointRefreshJob = null
         currentRegistration = null
+        lostNetworks.clear()
+        retries.clear()
         stopActiveAnnouncementLocked()
     }
 
@@ -85,30 +92,38 @@ class EspHomeNsdAdvertiser(
     private fun refreshEndpointLocked(reason: String) {
         val registration = currentRegistration ?: return
         val settings = registration.settings
-        val endpoint = selectEndpoint(
-            mode = settings.nsdInterfaceMode,
-            transportOrder = settings.nsdTransportOrder,
-        )
+        val endpoint = try {
+            selectEndpoint(settings.nsdInterfaceMode, settings.nsdTransportOrder)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            // A failed Android query (including a reflected getAllNetworks call)
+            // is not evidence that the working interface disappeared.
+            onLog("Cannot query mDNS networks, retrying in 5s: ${(error.cause ?: error).message}")
+            scheduleEndpointRefreshLocked("network query retry", 5_000L)
+            return
+        }
         if (endpoint == null) {
+            // Also recover if Android misses an availability callback during a handover.
+            val delayMs = retries.nextRetryMs(SystemClock.elapsedRealtime()) ?: PERIODIC_ANNOUNCE_INTERVAL_MS
+            scheduleEndpointRefreshLocked("network recheck", delayMs)
             if (activeEndpoint != null) {
                 onLog("mDNS endpoint unavailable after $reason; stopping current announcement")
                 stopActiveAnnouncementLocked()
+            } else if (reason == "startup") {
+                onLog("mDNS waiting for a matching network with an IPv4 address")
             }
             return
         }
 
-        if (endpoint == activeEndpoint) {
-            return
+        if (settings.nsdInterfaceMode == NsdInterfaceMode.PREFERRED) {
+            // A working fallback still needs to recheck the preferred network
+            // at its retry deadline, even if Android sends no more callbacks.
+            retries.nextRetryMs(SystemClock.elapsedRealtime())?.let {
+                scheduleEndpointRefreshLocked("preferred network retry", it)
+            }
         }
-
-        if (activeEndpoint != null) {
-            onLog(
-                "mDNS endpoint changed after $reason: " +
-                    "${activeEndpoint?.transportLabel}/${activeEndpoint?.ipv4Address?.hostAddress} -> " +
-                    "${endpoint.transportLabel}/${endpoint.ipv4Address.hostAddress}",
-            )
-        }
-        stopActiveAnnouncementLocked()
+        if (endpoint == activeEndpoint) return
 
         val serviceName = ProxyIdentity.sanitizeServiceName(settings.nodeName)
         val hostName = "$serviceName.local"
@@ -116,6 +131,7 @@ class EspHomeNsdAdvertiser(
         val txtAttributes = buildEspHomeMdnsTxtAttributes(
             macAddress = registration.macAddress,
             network = endpoint.transportLabel,
+            encryptionEnabled = settings.espHomeApiEncryptionKey.isNotBlank(),
         )
 
         // We intentionally bypass Android's NsdManager here:
@@ -143,6 +159,29 @@ class EspHomeNsdAdvertiser(
             onError("Unable to resolve mDNS multicast address: ${error.message}")
             return
         }
+
+        // Even a newly available VPN may have no multicast route. Keep a live
+        // fallback announced until the first send on the replacement succeeds.
+        if (settings.nsdInterfaceMode == NsdInterfaceMode.PREFERRED &&
+            activeSocket != null && activeEndpoint?.network !in lostNetworks
+        ) {
+            try {
+                createSocket(endpoint).use { sendPacket(it, announcePacket, multicastAddress) }
+            } catch (error: Exception) {
+                if (error !is IOException && error !is SecurityException) throw error
+                recordFailureLocked(endpoint, error)
+                scheduleEndpointRefreshLocked("preferred network still unavailable", NETWORK_RESELECT_DEBOUNCE_MS)
+                return
+            }
+        }
+        if (activeEndpoint != null) {
+            onLog(
+                "mDNS endpoint changed after $reason: " +
+                    "${activeEndpoint?.transportLabel}/${activeEndpoint?.ipv4Address?.hostAddress} -> " +
+                    "${endpoint.transportLabel}/${endpoint.ipv4Address.hostAddress}",
+            )
+        }
+        stopActiveAnnouncementLocked()
 
         onLog(
             "mDNS interface mode: ${settings.nsdInterfaceMode.name.lowercase()} " +
@@ -176,63 +215,69 @@ class EspHomeNsdAdvertiser(
         activeGoodbyePacket = goodbyePacket
         activeMulticastAddress = multicastAddress
         announcerJob = scope.launch {
-            val socket = createSocket(endpoint) ?: run {
+            try {
+                createSocket(endpoint).use { socket ->
+                    synchronized(this@EspHomeNsdAdvertiser) {
+                        if (generation != announcementGeneration) return@launch
+                        activeSocket = socket
+                    }
+                    repeat(INITIAL_ANNOUNCE_BURST_COUNT) { index ->
+                        if (index > 0) delay(INITIAL_ANNOUNCE_BURST_INTERVAL_MS.milliseconds)
+                        sendPacket(socket, announcePacket, multicastAddress)
+                    }
+                    synchronized(this@EspHomeNsdAdvertiser) {
+                        if (generation != announcementGeneration) return@launch
+                        retries.announced(endpoint)
+                    }
+                    onLog(
+                        "mDNS service announced as $instanceName " +
+                            "(type=$ESPHOME_SERVICE_TYPE, port=$servicePort, interval=${PERIODIC_ANNOUNCE_INTERVAL_MS}ms)",
+                    )
+                    while (isActive) {
+                        delay(PERIODIC_ANNOUNCE_INTERVAL_MS.milliseconds)
+                        synchronized(this@EspHomeNsdAdvertiser) {
+                            if (generation != announcementGeneration) return@launch
+                            refreshEndpointLocked("periodic check")
+                            if (generation != announcementGeneration) return@launch
+                        }
+                        sendPacket(socket, announcePacket, multicastAddress)
+                    }
+                }
+            } catch (_: CancellationException) {
+                // Normal shutdown path.
+            } catch (error: Exception) {
+                if (error !is IOException && error !is SecurityException) {
+                    onError("mDNS announcer stopped on ${endpoint.network}: ${error.message}")
+                    return@launch
+                }
                 synchronized(this@EspHomeNsdAdvertiser) {
-                    if (generation == announcementGeneration && activeEndpoint == endpoint) {
+                    // Closing an old socket during a handover may interrupt its send.
+                    if (generation != announcementGeneration) return@launch
+                    activeSocket = null
+                    recordFailureLocked(endpoint, error)
+                    refreshEndpointLocked("announcement failed")
+                }
+            } finally {
+                synchronized(this@EspHomeNsdAdvertiser) {
+                    if (generation == announcementGeneration) {
+                        activeSocket = null
                         activeEndpoint = null
                         activeGoodbyePacket = null
                         activeMulticastAddress = null
                         announcerJob = null
                     }
                 }
-                return@launch
-            }
-            synchronized(this@EspHomeNsdAdvertiser) {
-                if (generation != announcementGeneration || activeEndpoint != endpoint) {
-                    socket.close()
-                    return@launch
-                }
-                activeSocket = socket
-            }
-            try {
-                repeat(INITIAL_ANNOUNCE_BURST_COUNT) { index ->
-                    sendPacket(socket, announcePacket, multicastAddress)
-                    if (index == 0) {
-                        onLog(
-                            "mDNS service announced as $instanceName " +
-                                "(type=$ESPHOME_SERVICE_TYPE, port=$servicePort)",
-                        )
-                    }
-                    if (index < INITIAL_ANNOUNCE_BURST_COUNT - 1) {
-                        delay(INITIAL_ANNOUNCE_BURST_INTERVAL_MS.milliseconds)
-                    }
-                }
-                onLog("mDNS announcer running (interval=${PERIODIC_ANNOUNCE_INTERVAL_MS}ms)")
-                while (isActive) {
-                    delay(PERIODIC_ANNOUNCE_INTERVAL_MS.milliseconds)
-                    sendPacket(socket, announcePacket, multicastAddress)
-                }
-            } catch (_: CancellationException) {
-                // Normal shutdown path.
-            } catch (error: Throwable) {
-                onError(
-                    "mDNS announcer stopped " +
-                        "(network=${endpoint.network}, ip=${endpoint.ipv4Address.hostAddress}): ${error.message}",
-                )
-            } finally {
-                runCatching {
-                    sendPacket(socket, goodbyePacket, multicastAddress)
-                }
-                runCatching {
-                    socket.close()
-                }
-                synchronized(this@EspHomeNsdAdvertiser) {
-                    if (generation == announcementGeneration && activeSocket === socket) {
-                        activeSocket = null
-                    }
-                }
             }
         }
+    }
+
+    private fun recordFailureLocked(endpoint: SelectedEndpoint, error: Exception) {
+        val retryMs = retries.failed(endpoint, SystemClock.elapsedRealtime())
+        onLog(
+            "mDNS announcement failed on ${endpoint.transportLabel} " +
+                "(network=${endpoint.network}, ip=${endpoint.ipv4Address.hostAddress}): " +
+                "${error.message}. Checking alternatives, retry delay ${retryMs / 1000}s.",
+        )
     }
 
     private fun stopActiveAnnouncementLocked() {
@@ -268,19 +313,28 @@ class EspHomeNsdAdvertiser(
 
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                scheduleEndpointRefresh("network available")
+                refresh("network available") { lostNetworks.remove(network) }
             }
 
             override fun onLost(network: Network) {
-                scheduleEndpointRefresh("network lost")
+                // A network snapshot can still include the VPN after onLost.
+                refresh("network lost") { lostNetworks.add(network) }
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                scheduleEndpointRefresh("network capabilities changed")
+                refresh("network capabilities changed")
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                scheduleEndpointRefresh("network link properties changed")
+                refresh("network link properties changed")
+            }
+
+            private fun refresh(reason: String, update: () -> Unit = {}) {
+                synchronized(this@EspHomeNsdAdvertiser) {
+                    if (networkCallback !== this) return
+                    update()
+                    scheduleEndpointRefreshLocked(reason, NETWORK_RESELECT_DEBOUNCE_MS)
+                }
             }
         }
         val requestBuilder = NetworkRequest.Builder()
@@ -301,47 +355,45 @@ class EspHomeNsdAdvertiser(
         }
     }
 
-    private fun scheduleEndpointRefresh(reason: String) {
-        synchronized(this) {
-            if (currentRegistration == null) {
-                return
-            }
-            endpointRefreshJob?.cancel()
-            endpointRefreshJob = scope.launch {
-                delay(NETWORK_RESELECT_DEBOUNCE_MS.milliseconds)
-                synchronized(this@EspHomeNsdAdvertiser) {
-                    refreshEndpointLocked(reason)
-                }
+    private fun scheduleEndpointRefreshLocked(reason: String, delayMs: Long) {
+        // Coalesce callbacks without pushing the first deadline into the future.
+        val now = SystemClock.elapsedRealtime()
+        val pendingAt = endpointRefreshAtMs.takeIf { endpointRefreshJob?.isActive == true }
+        val delayUntilRefresh = mdnsRefreshDelayMs(now, pendingAt, delayMs) ?: return
+        endpointRefreshJob?.cancel()
+        endpointRefreshAtMs = now + delayUntilRefresh
+        endpointRefreshJob = scope.launch {
+            delay(delayUntilRefresh.milliseconds)
+            synchronized(this@EspHomeNsdAdvertiser) {
+                if (!isActive) return@launch
+                endpointRefreshJob = null
+                refreshEndpointLocked(reason)
             }
         }
     }
 
-    private fun createSocket(endpoint: SelectedEndpoint): MulticastSocket? {
-        return runCatching {
-            val socket = MulticastSocket(null)
+    private fun createSocket(endpoint: SelectedEndpoint): MulticastSocket {
+        val socket = MulticastSocket(null)
+        try {
+            socket.reuseAddress = true
             try {
-                socket.reuseAddress = true
-                try {
-                    socket.bind(InetSocketAddress(MDNS_PORT))
-                } catch (_: SocketException) {
-                    onLog("mDNS socket bind to :$MDNS_PORT failed, falling back to ephemeral source port")
-                    socket.bind(InetSocketAddress(0))
-                }
-                socket.timeToLive = MDNS_PACKET_TTL
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
-                    endpoint.network.bindSocket(socket)
-                } else {
-                    socket.networkInterface = NetworkInterface.getByInetAddress(endpoint.ipv4Address)
-                        ?: throw SocketException("No multicast interface for ${endpoint.ipv4Address.hostAddress}")
-                }
-                socket
-            } catch (error: Exception) {
-                socket.close()
-                throw error
+                socket.bind(InetSocketAddress(MDNS_PORT))
+            } catch (_: SocketException) {
+                onLog("mDNS socket bind to :$MDNS_PORT failed, falling back to ephemeral source port")
+                socket.bind(InetSocketAddress(0))
             }
-        }.onFailure { error ->
-            onError("Unable to create mDNS socket for network ${endpoint.network}: ${error.message}")
-        }.getOrNull()
+            socket.timeToLive = MDNS_PACKET_TTL
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+                endpoint.network.bindSocket(socket)
+            } else {
+                socket.networkInterface = NetworkInterface.getByInetAddress(endpoint.ipv4Address)
+                    ?: throw SocketException("No multicast interface for ${endpoint.ipv4Address.hostAddress}")
+            }
+            return socket
+        } catch (error: Exception) {
+            socket.close()
+            throw error
+        }
     }
 
     private fun sendPacket(socket: MulticastSocket, payload: ByteArray, multicastAddress: InetAddress) {
@@ -465,12 +517,9 @@ class EspHomeNsdAdvertiser(
         }
 
         val allNetworks = getAllNetworksCompat(manager)
-        if (allNetworks.isEmpty()) {
-            onError("mDNS unavailable: no active networks found")
-            return null
-        }
-
+        lostNetworks.retainAll(allNetworks.toSet())
         val endpoints = allNetworks.mapNotNull { network ->
+            if (network in lostNetworks) return@mapNotNull null
             val capabilities = manager.getNetworkCapabilities(network) ?: return@mapNotNull null
             val transports = nsdTransports(capabilities)
             val linkProperties = manager.getLinkProperties(network) ?: return@mapNotNull null
@@ -487,13 +536,6 @@ class EspHomeNsdAdvertiser(
                 transportLabel = transportLabel(capabilities),
             )
         }
-        if (endpoints.isEmpty()) {
-            onError(
-                "mDNS interface mode ${mode.name.lowercase()} selected but no matching network with IPv4 address is available",
-            )
-            return null
-        }
-
         val activeNetwork = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             manager.activeNetwork
         } else {
@@ -509,16 +551,7 @@ class EspHomeNsdAdvertiser(
                 isActiveNetwork = endpoint.network == activeNetwork,
             )
         }
-        return NsdEndpointSelectionPolicy.chooseEndpoint(
-            mode = mode,
-            transportOrder = transportOrder,
-            candidates = candidates,
-        ) ?: run {
-            onError(
-                "mDNS interface mode ${mode.name.lowercase()} selected but no preferred matching network with IPv4 address is available",
-            )
-            null
-        }
+        return retries.select(mode, transportOrder, candidates, SystemClock.elapsedRealtime())
     }
 
     private fun getAllNetworksCompat(manager: ConnectivityManager): List<Network> {
@@ -597,10 +630,13 @@ class EspHomeNsdAdvertiser(
 internal fun buildEspHomeMdnsTxtAttributes(
     macAddress: String,
     network: String,
+    encryptionEnabled: Boolean,
 ): LinkedHashMap<String, String> = linkedMapOf(
     "version" to EspHomeCompatibility.VERSION,
     "mac" to macAddress,
     "platform" to "ESP32",
     "board" to "android",
     "network" to network,
-)
+).apply {
+    if (encryptionEnabled) put("api_encryption", EspHomeCompatibility.NOISE_PROTOCOL_NAME)
+}

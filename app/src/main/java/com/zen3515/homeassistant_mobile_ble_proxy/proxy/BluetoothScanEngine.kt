@@ -11,10 +11,14 @@ import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.pm.PackageManager
-import android.os.Build
 import android.location.LocationManager
+import android.os.Build
+import android.os.SystemClock
+import android.provider.Settings
+import androidx.annotation.RequiresApi
 import androidx.core.content.getSystemService
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import androidx.core.location.LocationManagerCompat
 import java.io.ByteArrayOutputStream
 import kotlin.time.Duration.Companion.milliseconds
@@ -33,6 +37,10 @@ data class RawAdvertisement(
     val data: ByteArray,
     val name: String? = null,
 ) {
+    // Signal strength can fluctuate between identical broadcasts. Keep all the
+    // payload bytes so distinct readings with the same hash still compare unequal.
+    internal fun fingerprint(): RawAdvertisement = copy(rssi = 0, data = data.copyOf())
+
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is RawAdvertisement) return false
@@ -75,7 +83,6 @@ class BluetoothScanEngine(
             size > MAX_LAST_SEEN_DEVICES
     }
 
-    private val retryLock = Any()
     private val managedTargetDevicesLock = Any()
 
     @Volatile
@@ -102,20 +109,27 @@ class BluetoothScanEngine(
     @Volatile
     private var lastFilterDescription: String = "broad"
 
-    private val callback = object : ScanCallback() {
+    // Android can deliver callbacks after stopScan. A callback belongs to one
+    // platform registration, even when only the profile or scan mode changed.
+    @Volatile
+    private var callback: ScanCallback? = null
+
+    private fun newCallback() = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            handleScanResult(result)
+            if (callback === this) handleScanResult(result)
         }
 
         override fun onBatchScanResults(results: MutableList<ScanResult>) {
             for (result in results) {
+                if (callback !== this) return
                 handleScanResult(result)
             }
         }
 
         override fun onScanFailed(errorCode: Int) {
             synchronized(this@BluetoothScanEngine) {
-                if (shutdown) return
+                if (shutdown || callback !== this) return
+                callback = null
                 running = false
                 scanner = null
                 setActiveProfile(null)
@@ -159,7 +173,7 @@ class BluetoothScanEngine(
         currentMode = mode
         if (shouldRestart) {
             stop()
-            start(configuredProfile, mode)
+            start()
         }
     }
 
@@ -170,6 +184,8 @@ class BluetoothScanEngine(
     }
 
     fun isRunning(): Boolean = running
+
+    fun currentMode(): ScannerMode = currentMode
 
     fun currentProfile(): ScanProfile = activeProfile ?: configuredProfile
 
@@ -185,7 +201,7 @@ class BluetoothScanEngine(
     internal fun releasePause(token: BluetoothScanPauseToken, hasSubscribers: Boolean): Boolean {
         if (!pauses.release(token) || shutdown || !hasSubscribers) return false
         // Screen lock, target filters and the client-selected mode can change while paused.
-        return startInternal(configuredProfile, currentMode, fromRetry = false)
+        return startInternal(fromRetry = false)
     }
 
     private fun setActiveProfile(profile: ScanProfile?) {
@@ -201,74 +217,94 @@ class BluetoothScanEngine(
             return false
         }
         stop()
-        return start(profile, currentMode)
-    }
-
-    fun start(mode: ScannerMode = currentMode): Boolean {
-        return start(configuredProfile, mode)
-    }
-
-    fun start(profile: ScanProfile, mode: ScannerMode = currentMode): Boolean {
-        return startInternal(profile = profile, mode = mode, fromRetry = false)
+        return start()
     }
 
     @Synchronized
-    private fun startInternal(profile: ScanProfile, mode: ScannerMode, fromRetry: Boolean): Boolean {
-        if (shutdown) return false
-        if (!fromRetry) pauses.requested = true
-        configuredProfile = profile
-        currentMode = mode
-        if (!fromRetry) {
-            cancelPendingRetry()
-        }
-        if (!pauses.canStart) return false
-        if (running) {
-            return true
-        }
+    fun start(): Boolean = startInternal(fromRetry = false)
 
-        val scanPermissionGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED
+    /** The platform discards registrations when the adapter powers off. Keep subscriber intent. */
+    @Synchronized
+    internal fun onBluetoothDisabled() {
+        if (shutdown || !pauses.canStart) return
+        cancelPendingRetry()
+        markStartFailed()
+    }
+
+    /** Recover after Bluetooth or permissions return without reviving a stopped or paused scan. */
+    @Synchronized
+    internal fun retryIfAvailable(): Boolean {
+        if (shutdown || running || !pauses.canStart || retryJob != null) return false
+        if (!hasScanPermissions()) return false
+        return startInternal(fromRetry = true)
+    }
+
+    private fun hasScanPermissions(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
         } else {
             hasAnyLocationPermission()
         }
-        if (!scanPermissionGranted) {
-            onError("Missing Bluetooth scan permission")
+
+    // Callers hold the engine monitor. Always use the latest settings, including on retry.
+    private fun startInternal(fromRetry: Boolean): Boolean {
+        if (shutdown) return false
+        if (!fromRetry) {
+            pauses.requested = true
+            cancelPendingRetry()
+        }
+        if (!pauses.canStart) return false
+        if (running) return true
+        val profile = configuredProfile
+        val mode = currentMode
+
+        if (!hasScanPermissions()) {
+            onError("Missing permission to scan and read Bluetooth devices")
             onStateChanged(RuntimeScannerState.FAILED)
             return false
         }
 
-        if (!hasAnyLocationPermission()) {
-            onLog("Location permission not granted; some devices may suppress BLE scan results")
-        }
-        if (!isLocationServiceEnabled()) {
-            onLog("Location service is disabled; some devices may suppress BLE scan results")
-        }
+        // Permission can change between the check and any adapter call,
+        // including isEnabled and getBluetoothLeScanner during a restart.
+        return try {
+            val localAdapter = adapter
+            if (localAdapter == null || !localAdapter.isEnabled) {
+                if (fromRetry) return false // Already failed. Wait for Bluetooth without repeating the error.
+                onError("Bluetooth adapter is unavailable or disabled")
+                onStateChanged(RuntimeScannerState.FAILED)
+                return false
+            }
 
-        val localAdapter = adapter
-        if (localAdapter == null || !localAdapter.isEnabled) {
-            onError("Bluetooth adapter is unavailable or disabled")
-            onStateChanged(RuntimeScannerState.FAILED)
-            return false
-        }
+            val localScanner = localAdapter.bluetoothLeScanner
+            if (localScanner == null) {
+                onError("Bluetooth LE scanner not available")
+                onStateChanged(RuntimeScannerState.FAILED)
+                return false
+            }
 
-        val localScanner = localAdapter.bluetoothLeScanner
-        if (localScanner == null) {
-            onError("Bluetooth LE scanner not available")
-            onStateChanged(RuntimeScannerState.FAILED)
-            return false
-        }
+            if (!hasAnyLocationPermission()) {
+                onLog("Location permission not granted; some devices may suppress BLE scan results")
+            }
+            if (!isLocationServiceEnabled()) {
+                onLog("Location service is disabled; some devices may suppress BLE scan results")
+            }
 
-        val settings = buildScanSettings(mode)
-        val platformScanFilters = when (profile) {
-            ScanProfile.UNLOCKED_BROAD,
-            ScanProfile.LOCKED_BROAD_FALLBACK,
-            -> emptyList()
-            ScanProfile.LOCKED_TARGETED -> buildPlatformScanFilters(currentManagedTargetDevices())
-        }
-        val filters = platformScanFilters.ifEmpty { null }
-
-        return runCatching {
+            val settings = buildScanSettings(mode)
+            val filters = if (profile == ScanProfile.LOCKED_TARGETED) {
+                buildPlatformScanFilters(currentManagedTargetDevices()).ifEmpty { null }
+            } else {
+                null
+            }
             onStateChanged(RuntimeScannerState.STARTING)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                val waitMs = scanStartWindow(context).reserveOrDelayMs(SystemClock.elapsedRealtime())
+                if (waitMs > 0) {
+                    onLog("Waiting ${waitMs}ms before starting BLE scan to avoid Android's scan rate limit")
+                    scheduleStart(waitMs, fromRetry = false)
+                    return false
+                }
+            }
             val scanModeLabel = when (mode) {
                 ScannerMode.PASSIVE -> "low_power"
                 ScannerMode.ACTIVE -> "low_latency"
@@ -297,7 +333,10 @@ class BluetoothScanEngine(
                     onLog("BLE scan running in locked broad fallback; Android may suppress broad scanning while locked")
                 }
             }
-            localScanner.startScan(filters, settings, callback)
+            val registration = newCallback()
+            callback = registration
+            localScanner.startScan(filters, settings, registration)
+            if (callback !== registration) return false
             onLog("BLE scan started with callback delivery")
             scanner = localScanner
             running = true
@@ -314,16 +353,25 @@ class BluetoothScanEngine(
                 onLog("BLE scan restarted after failure")
             }
             true
-        }.getOrElse {
-            running = false
-            scanner = null
-            setActiveProfile(null)
-            onStateChanged(RuntimeScannerState.FAILED)
-            val detail = it.message ?: it.javaClass.simpleName
+        } catch (denied: SecurityException) {
+            markStartFailed()
+            onError("Bluetooth scan permission denied: ${denied.message}")
+            false
+        } catch (error: RuntimeException) {
+            markStartFailed()
+            val detail = error.message ?: error.javaClass.simpleName
             onError("Failed to start BLE scan: $detail")
             scheduleScanRetry(START_SCAN_FAILED_ERROR_CODE, "START_SCAN_EXCEPTION")
             false
         }
+    }
+
+    private fun markStartFailed() {
+        callback = null
+        running = false
+        scanner = null
+        setActiveProfile(null)
+        onStateChanged(RuntimeScannerState.FAILED)
     }
 
     @Synchronized
@@ -335,6 +383,8 @@ class BluetoothScanEngine(
     private fun stopPlatformScan() {
         retryAttempt = 0
         cancelPendingRetry()
+        val registration = callback
+        callback = null
         if (!running) {
             scanner = null
             setActiveProfile(null)
@@ -350,9 +400,9 @@ class BluetoothScanEngine(
         }
         if (!scanPermissionGranted) {
             onLog("Skipping stopScan because Bluetooth scan permission is not granted")
-        } else {
+        } else if (registration != null) {
             runCatching {
-                scanner?.stopScan(callback)
+                scanner?.stopScan(registration)
             }.onFailure {
                 onError("Failed to stop BLE scan: ${it.message}")
             }
@@ -377,35 +427,30 @@ class BluetoothScanEngine(
             return
         }
 
-        synchronized(retryLock) {
-            val existingRetry = retryJob
-            if (existingRetry != null && existingRetry.isActive) {
-                return
-            }
-            retryAttempt += 1
-            val attempt = retryAttempt
-            onLog(
-                "Retrying BLE scan in ${SCAN_FAILED_RETRY_DELAY_MS}ms " +
-                    "after $failureName (code=$errorCode, attempt=$attempt)",
-            )
-            retryJob = scope.launch {
-                delay(SCAN_FAILED_RETRY_DELAY_MS.milliseconds)
-                synchronized(retryLock) {
-                    retryJob = null
-                }
-                synchronized(this@BluetoothScanEngine) {
-                    if (shutdown || !pauses.canStart || running) return@launch
-                    startInternal(profile = configuredProfile, mode = currentMode, fromRetry = true)
-                }
+        if (retryJob != null) return
+        retryAttempt += 1
+        onLog(
+            "Retrying BLE scan in ${SCAN_FAILED_RETRY_DELAY_MS}ms " +
+                "after $failureName (code=$errorCode, attempt=$retryAttempt)",
+        )
+        scheduleStart(SCAN_FAILED_RETRY_DELAY_MS, fromRetry = true)
+    }
+
+    private fun scheduleStart(delayMs: Long, fromRetry: Boolean) {
+        retryJob = scope.launch {
+            delay(delayMs.milliseconds)
+            synchronized(this@BluetoothScanEngine) {
+                if (retryJob !== coroutineContext[Job]) return@launch
+                retryJob = null
+                if (shutdown || !pauses.canStart || running) return@launch
+                startInternal(fromRetry)
             }
         }
     }
 
     private fun cancelPendingRetry() {
-        synchronized(retryLock) {
-            retryJob?.cancel()
-            retryJob = null
-        }
+        retryJob?.cancel()
+        retryJob = null
     }
 
     private fun scanFailureName(errorCode: Int): String {
@@ -444,29 +489,11 @@ class BluetoothScanEngine(
     }
 
     private fun buildPlatformScanFilters(targets: List<ManagedTargetDevice>): List<ScanFilter> {
-        if (targets.isEmpty()) {
-            return emptyList()
-        }
-        val filters = mutableListOf<ScanFilter>()
-        for ((_, macAddress, name, enableLockScreenScan) in targets) {
-            if (!enableLockScreenScan) continue
-
-            val exactMac = ProxyIdentity.normalizeMacAddress(macAddress)
-            val exactName = name.trim().ifEmpty { null }
-            if (exactMac == null && exactName == null) {
-                continue
+        return LockScreenFilter.forTargets(targets).map { selector ->
+            when (selector) {
+                is LockScreenFilter.Address -> ScanFilter.Builder().setDeviceAddress(selector.mac).build()
+                is LockScreenFilter.Name -> ScanFilter.Builder().setDeviceName(selector.name).build()
             }
-            val builder = ScanFilter.Builder()
-            if (exactMac != null) {
-                builder.setDeviceAddress(exactMac)
-            }
-            if (exactName != null) {
-                builder.setDeviceName(exactName)
-            }
-            filters += builder.build()
-        }
-        return filters.distinctBy { filter ->
-            "${filter.deviceAddress.orEmpty()}|${filter.deviceName.orEmpty()}"
         }
     }
 
@@ -502,24 +529,35 @@ class BluetoothScanEngine(
     }
 
     companion object {
+        private var scanStarts: ScanStartWindow? = null
+
+        // Android tracks recent registrations even across app process restarts.
+        // Persist only five elapsed times and the boot count, never device data.
+        @RequiresApi(Build.VERSION_CODES.N)
+        @Synchronized
+        private fun scanStartWindow(context: Context): ScanStartWindow {
+            scanStarts?.let { return it }
+            val boot = try {
+                Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
+            } catch (_: SecurityException) {
+                -1
+            }
+            val window = if (boot < 0) {
+                ScanStartWindow()
+            } else {
+                val prefs = context.getSharedPreferences("ble_scan_timing", Context.MODE_PRIVATE)
+                ScanStartWindow(boot, prefs.getString("starts", null)) { history ->
+                    prefs.edit { putString("starts", history) }
+                }
+            }
+            scanStarts = window
+            return window
+        }
+
         private const val MAX_LAST_SEEN_DEVICES = 1024
 
-        fun platformEligibleTargetCount(targets: List<ManagedTargetDevice>): Int {
-            return targets
-                .asSequence()
-                .filter { it.enableLockScreenScan }
-                .mapNotNull { target ->
-                    val exactMac = ProxyIdentity.normalizeMacAddress(target.macAddress)
-                    val exactName = target.name.trim().ifEmpty { null }
-                    if (exactMac == null && exactName == null) {
-                        null
-                    } else {
-                        "${exactMac.orEmpty()}|${exactName.orEmpty()}"
-                    }
-                }
-                .distinct()
-                .count()
-        }
+        fun platformEligibleTargetCount(targets: List<ManagedTargetDevice>): Int =
+            LockScreenFilter.forTargets(targets).size
 
         private const val MAX_RAW_ADVERTISEMENT_LENGTH = 62
         private const val SCAN_FAILED_RETRY_DELAY_MS = 5_000L

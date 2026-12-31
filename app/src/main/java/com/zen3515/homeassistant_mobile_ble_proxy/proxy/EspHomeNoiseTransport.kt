@@ -373,7 +373,7 @@ internal class EspHomeNoiseTransport(
         private const val X25519_SHARED_SECRET_SIZE = 32
 
         private val EMPTY_BYTES = ByteArray(0)
-        private val PROTOCOL_NAME = "Noise_NNpsk0_25519_ChaChaPoly_SHA256".toByteArray(Charsets.US_ASCII)
+        private val PROTOCOL_NAME = EspHomeCompatibility.NOISE_PROTOCOL_NAME.toByteArray(Charsets.US_ASCII)
         private val PROLOGUE_PREFIX = "NoiseAPIInit".toByteArray(Charsets.US_ASCII)
 
         private fun buildPrologue(clientHello: ByteArray): ByteArray {

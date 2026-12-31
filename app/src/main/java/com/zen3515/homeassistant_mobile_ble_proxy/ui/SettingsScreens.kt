@@ -217,6 +217,7 @@ internal fun SettingsScreen(
                 icon = Icons.Outlined.Dns,
                 valid = identityValid,
             ) {
+                HelpText("Restart the proxy to apply changes to identity and connection details.")
                 EditorField(
                     "ESPHome node name", draftSettings.nodeName,
                     { onDraftSettingsChange(draftSettings.copy(nodeName = it)) },
@@ -295,6 +296,7 @@ internal fun SettingsScreen(
                         )
                     }
                 }
+                HelpText("Home Assistant can override this default. If locked scans miss updates, try Active in the phone’s ESPHome settings in Home Assistant.")
                 HorizontalDivider()
                 EditorField(
                     "Watchdog check interval (ms)", watchdogIntervalInput, onWatchdogIntervalInputChange,
@@ -317,7 +319,7 @@ internal fun SettingsScreen(
                 )
                 EditorField(
                     "Deduplication window (ms)", dedupWindowInput, onDedupWindowInputChange,
-                    hint = "0–60,000 ms per device. Use 0 to disable. Active GATT connections bypass this window.",
+                    hint = "Ignore repeated data from each device for up to 60,000 ms. Use 0 to disable.",
                     valid = dedupWindowValid, numeric = true,
                 )
                 EditorField(
@@ -325,6 +327,7 @@ internal fun SettingsScreen(
                     hint = "0–3,600,000 ms per device. Use 0 to disable. Devices unseen for 30 minutes forward immediately.",
                     valid = discoveryThrottleIntervalValid, numeric = true,
                 )
+                HelpText("When either timing filter is enabled, the proxy skips advertisements from devices with an active GATT connection.")
             }
             EditorSection(
                 title = "Integrations & logging", summary = "BLE advertisement proxy and GATT packet logs",
@@ -397,7 +400,7 @@ private fun DiscoveryOptions(settings: ProxySettings, onChange: (ProxySettings) 
         val transportOrder = NsdAdvertiseDefaults.sanitizeTransportOrder(settings.nsdTransportOrder)
         val availableTransports = transportOrder + NsdAdvertiseTransport.entries.filterNot { it in transportOrder }
         HorizontalDivider()
-        HelpText("The proxy uses the first available network in this order.")
+        HelpText("Discovery uses the first available network below. If it disconnects or announcements fail, the proxy tries the next enabled network and returns when the preferred network recovers.")
         availableTransports.forEach { transport ->
             val index = transportOrder.indexOf(transport)
             val enabled = index >= 0
@@ -520,7 +523,7 @@ internal fun ManagedTargetDevicesScreen(
         ) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    HelpText("Use an exact MAC address or device name for screen-off scanning. For devices with a PIN or passkey, pair once on this phone.")
+                    HelpText("Android can pause unfiltered scans when the screen turns off. Use a stable MAC address when possible. For devices with a PIN or passkey, pair once on this phone.")
                     MenuGroup {
                         Column(Modifier.padding(16.dp)) {
                             ToggleRow(
@@ -548,7 +551,14 @@ internal fun ManagedTargetDevicesScreen(
                         hint = if (validMac) "Example: AA:BB:CC:DD:EE:FF" else "Enter six pairs of hex digits.",
                         valid = validMac,
                     )
-                    EditorField("Exact device name", target.name, { update(target.copy(name = it)) })
+                    EditorField(
+                        "Exact device name", target.name, { update(target.copy(name = it)) },
+                        hint = if (target.macAddress.isNotBlank()) {
+                            "Lock-screen scanning uses the MAC address even if the name is missing."
+                        } else {
+                            "Use the exact name the device broadcasts. A nickname in Home Assistant won’t match. Some devices omit their name."
+                        },
+                    )
                     if (target.macAddress.isBlank() && target.name.isBlank()) {
                         Text("Enter a MAC address or device name.", color = MaterialTheme.colorScheme.error,
                             style = MaterialTheme.typography.bodySmall)

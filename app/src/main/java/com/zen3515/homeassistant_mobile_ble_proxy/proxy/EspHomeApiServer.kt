@@ -53,11 +53,11 @@ class EspHomeApiServer(
 
     private val clientsLock = Any()
     private val clients = mutableSetOf<ClientSession>()
+    private val pendingClients = EspHomePendingClients(SystemClock::elapsedRealtime)
+    private val flushLock = Any()
     private val pendingAdvertisementsLock = Any()
     private val pendingAdvertisements = java.util.LinkedHashMap<Long, RawAdvertisement>()
-    private val pendingFingerprintToAddress = HashMap<AdvertisementFingerprint, Long>()
-    private val pendingAddressToFingerprint = HashMap<Long, AdvertisementFingerprint>()
-    private val lastObservedAtByFingerprint = java.util.LinkedHashMap<AdvertisementFingerprint, Long>()
+    private val lastObservedAtByFingerprint = java.util.LinkedHashMap<RawAdvertisement, Long>()
     private val dedupLock = Any()
     private val lastForwardedAdvertisementStateByAddress = HashMap<Long, DedupState>()
     private val discoveryThrottleLock = Any()
@@ -80,6 +80,8 @@ class EspHomeApiServer(
         )
     }
 
+    // Preserve callback order, especially when the same address reconnects during teardown.
+    private val gattDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val gattManager = BluetoothGattProxyManager(
         context = context,
         maxConnections = MAX_CONNECTION_SLOTS,
@@ -87,7 +89,7 @@ class EspHomeApiServer(
         onPauseScanning = scannerEngine::pauseScanning,
         onResumeScanning = ::resumeScanning,
         onEvent = { event ->
-            scope.launch {
+            scope.launch(gattDispatcher) {
                 handleGattEvent(event)
             }
         },
@@ -99,8 +101,7 @@ class EspHomeApiServer(
         },
     )
 
-    @Volatile
-    private var configuredScannerMode: ScannerMode = settings.scannerMode
+    private val scannerModes = ScannerModePolicy<ClientSession>(settings.scannerMode)
 
     @Volatile
     private var scannerState: RuntimeScannerState = RuntimeScannerState.IDLE
@@ -139,6 +140,7 @@ class EspHomeApiServer(
             return serverSocket?.localPort ?: settings.apiPort
         }
         resetAdvertisementRuntimeState()
+        scannerEngine.setMode(settings.scannerMode)
 
         val socket = ServerSocket()
         socket.reuseAddress = true
@@ -147,6 +149,14 @@ class EspHomeApiServer(
 
         acceptJob = scope.launch {
             acceptLoop(socket)
+        }
+        // A lost VPN route can leave a TCP write blocked while BLE reception
+        // stays healthy. Run independently of both socket I/O and the scan watchdog.
+        scope.launch(Dispatchers.Default) {
+            while (isActive) {
+                delay(5_000L)
+                expireStalledClients()
+            }
         }
         advertisementFlushJob = scope.launch {
             val flushInterval = settings.advertisementFlushIntervalMs.milliseconds
@@ -190,19 +200,30 @@ class EspHomeApiServer(
         bleAdvEventJob = null
         scope.cancel()
         runCatching { socket?.close() }
+        pendingClients.shutdown()
         resetAdvertisementRuntimeState()
 
         val sessions = synchronized(clientsLock) {
             val snapshot = clients.toList()
             clients.clear()
+            ProxyRuntimeState.setClientCount(0)
             snapshot
         }
 
         sessions.forEach { it.closeQuietly() }
         gattManager.stop()
         bleAdvRuntime?.advertiser?.shutdown()
-        ProxyRuntimeState.setClientCount(0)
         log("API server stopped")
+    }
+
+    internal fun onBluetoothStateChanged(enabled: Boolean) {
+        if (closed.get()) return
+        if (enabled) {
+            scannerEngine.retryIfAvailable()
+        } else {
+            scannerEngine.onBluetoothDisabled()
+            gattManager.onBluetoothDisabled()
+        }
     }
 
     fun publishAdvertisement(advertisement: RawAdvertisement) {
@@ -247,7 +268,7 @@ class EspHomeApiServer(
                 lastObservedAtByFingerprint.remove(oldestObservedKey)
             }
 
-            val dropped = enqueuePendingAdvertisementLocked(advertisement, fingerprint)
+            val dropped = enqueuePendingAdvertisementLocked(advertisement)
             if (dropped) {
                 droppedAdvertisements += 1
                 shouldLogDropCount = droppedAdvertisements == 1L || droppedAdvertisements % 500L == 0L
@@ -279,20 +300,22 @@ class EspHomeApiServer(
         }
     }
 
-    fun recoverScannerIfStalled(maxSilenceMs: Long = DEFAULT_SCANNER_STALL_TIMEOUT_MS): Boolean {
+    fun recoverScannerIfStalled(maxSilenceMs: Long = DEFAULT_SCANNER_STALL_TIMEOUT_MS): Boolean = synchronized(scannerEngine) {
         if (closed.get()) return false
-        if (scannerState != RuntimeScannerState.RUNNING) {
-            resetReceiveRateTracking()
-            return false
-        }
-
         val hasAdvertisementSubscribers = synchronized(clientsLock) { clients.any { it.subscribedAdvertisements } }
         if (!hasAdvertisementSubscribers) {
             resetReceiveRateTracking()
             return false
         }
 
+        if (scannerState != RuntimeScannerState.RUNNING) {
+            resetReceiveRateTracking()
+            return scannerState == RuntimeScannerState.FAILED && scannerEngine.retryIfAvailable()
+        }
+
         val now = SystemClock.elapsedRealtime()
+        val profile = scannerEngine.currentProfile()
+        val silenceTimeoutMs = profile.silenceTimeoutMs(maxSilenceMs)
         val lastReceivedAt = lastAdvertisementReceivedAtMs
         if (lastReceivedAt <= 0L) {
             val scannerRunningSince = lastScannerRunningAtMs
@@ -301,7 +324,7 @@ class EspHomeApiServer(
             }
 
             val noResultDurationMs = now - scannerRunningSince
-            if (noResultDurationMs >= maxSilenceMs) {
+            if (noResultDurationMs >= silenceTimeoutMs) {
                 val reason = "No BLE advertisements observed for ${noResultDurationMs}ms after scanner entered running state"
                 return restartScannerForRecovery(reason, now)
             }
@@ -309,13 +332,15 @@ class EspHomeApiServer(
         }
 
         val silenceMs = now - lastReceivedAt
-        if (silenceMs >= maxSilenceMs) {
+        if (silenceMs >= silenceTimeoutMs) {
             val reason = "No BLE advertisements for ${silenceMs}ms while clients are subscribed"
             return restartScannerForRecovery(reason, now)
         }
 
+        // A burst from a single target is not a baseline for the whole neighborhood.
+        if (profile == ScanProfile.LOCKED_TARGETED) return false
         val lowRateReason = evaluateLowRateScannerHealth(now)
-        return lowRateReason != null && restartScannerForRecovery(lowRateReason, now)
+        lowRateReason != null && restartScannerForRecovery(lowRateReason, now)
     }
 
     fun onScannerStateChanged(state: RuntimeScannerState) {
@@ -323,6 +348,10 @@ class EspHomeApiServer(
         scannerState = state
         if (state == RuntimeScannerState.RUNNING) {
             lastScannerRunningAtMs = SystemClock.elapsedRealtime()
+            // A locked scan may see only one sensor. Start a new silence window and
+            // avoid comparing its packet rate with the previous broad scan.
+            lastAdvertisementReceivedAtMs = 0L
+            resetReceiveRateTracking(lastScannerRunningAtMs)
         } else if (state == RuntimeScannerState.IDLE ||
             state == RuntimeScannerState.STOPPED ||
             state == RuntimeScannerState.FAILED
@@ -359,14 +388,14 @@ class EspHomeApiServer(
     }
 
     private fun handleClient(socket: Socket) {
-        if (closed.get()) {
+        if (closed.get() || !pendingClients.begin(socket)) {
             runCatching { socket.close() }
             return
         }
-        socket.tcpNoDelay = true
         val remoteAddress = socket.inetAddress?.hostAddress ?: socket.remoteSocketAddress.toString()
 
         val session = runCatching {
+            socket.tcpNoDelay = true
             val input = socket.inputStream
             val output = socket.outputStream
 
@@ -397,23 +426,15 @@ class EspHomeApiServer(
                 }
             }
             runCatching { socket.close() }
+            pendingClients.finish(socket)
             if (error !is IOException) {
                 onError("Client session setup failed: ${error.message}")
             }
             return
         }
 
-        log("Client connected: $remoteAddress")
-        if (closed.get()) {
-            session.closeQuietly()
-            return
-        }
-        if (!registerClient(session)) {
-            session.closeQuietly()
-            return
-        }
-
         var lastInboundType: Int? = null
+        var registered = false
         try {
             while (scope.isActive) {
                 val frame = session.transport.readFrame()
@@ -424,6 +445,25 @@ class EspHomeApiServer(
                     break
                 }
                 lastInboundType = frame.typeId
+                // Noise (when configured) and Hello precede capabilities and Bluetooth commands.
+                // A pre-setup ping or identity probe must not disable the setup deadline.
+                if (!registered) {
+                    when (frame.typeId) {
+                        EspHomeMessageType.HELLO_REQUEST,
+                        EspHomeMessageType.PING_REQUEST,
+                        EspHomeMessageType.DEVICE_INFO_REQUEST,
+                        EspHomeMessageType.DISCONNECT_REQUEST,
+                        -> if (!handleFrame(session, frame)) return
+                        else -> return
+                    }
+                    if (frame.typeId != EspHomeMessageType.HELLO_REQUEST) continue
+                    if (!pendingClients.finish(socket) || !registerClient(session)) return
+                    registered = true
+                    session.keepalive.receivedFrame()
+                    log("Client connected: $remoteAddress")
+                    continue
+                }
+                session.keepalive.receivedFrame()
                 val keepOpen = handleFrame(session, frame)
                 if (!keepOpen) {
                     log(
@@ -442,6 +482,7 @@ class EspHomeApiServer(
                 "Client session failed (${messageTypeName(lastInboundType)}): ${e.message}",
             )
         } finally {
+            if (!registered) pendingClients.finish(socket)
             unregisterClient(session)
             session.closeQuietly()
             log("Client disconnected: $remoteAddress")
@@ -452,30 +493,73 @@ class EspHomeApiServer(
         val count = synchronized(clientsLock) {
             if (closed.get()) return false
             clients.add(session)
+            ProxyRuntimeState.setClientCount(clients.size)
             clients.size
         }
-        ProxyRuntimeState.setClientCount(count)
         log("Clients now: $count")
         return true
     }
 
-    private fun unregisterClient(session: ClientSession) {
-        var shouldStopScanner = false
-        val count = synchronized(clientsLock) {
-            val removed = clients.remove(session)
-            if (removed && session.subscribedAdvertisements && clients.none { it.subscribedAdvertisements }) {
-                shouldStopScanner = true
+    private fun expireStalledClients() {
+        pendingClients.expireStalled()
+        val sessions = synchronized(clientsLock) { clients.toList() }
+        for (session in sessions) {
+            val stalledWrite = session.writer.expireStalledWrite()
+            if (!stalledWrite) {
+                when (session.keepalive.poll()) {
+                    EspHomeKeepalive.Action.NONE -> continue
+                    EspHomeKeepalive.Action.PING -> {
+                        // Never block the watchdog on the socket it monitors.
+                        scope.launch { sendToSession(session, EspHomeMessageType.PING_REQUEST, EMPTY_PAYLOAD) }
+                        continue
+                    }
+                    EspHomeKeepalive.Action.CLOSE -> Unit
+                }
             }
+            session.closeQuietly()
+            val reason = if (stalledWrite) "a stalled ESPHome write" else "an unanswered ESPHome ping"
+            log("Closed ${session.remoteAddress} after $reason")
+            unregisterClient(session)
+        }
+    }
+
+    private fun unregisterClient(session: ClientSession) {
+        var lastSubscriberLeft = false
+        val count = synchronized(clientsLock) {
+            // Read, write and timeout paths can all observe the same disconnect.
+            if (!clients.remove(session)) return
+            if (session.subscribedAdvertisements && clients.none { it.subscribedAdvertisements }) {
+                lastSubscriberLeft = true
+            }
+            ProxyRuntimeState.setClientCount(clients.size)
             clients.size
         }
-        ProxyRuntimeState.setClientCount(count)
 
-        if (shouldStopScanner && !closed.get()) {
-            scannerEngine.stop()
-            clearAdvertisementDeliveryState("last advertisement client disconnected")
-            log("Stopped scanner because no subscribed BLE advertisement clients remain")
-        }
+        gattManager.releaseClient(session.gattClient, disconnected = true)
+        if (lastSubscriberLeft) updateScannerSubscriptionState()
+        updateScannerMode { disconnect(session) }
         log("Clients now: $count")
+    }
+
+    fun updateDefaultScannerMode(mode: ScannerMode) {
+        updateScannerMode { defaultMode = mode }
+    }
+
+    private fun updateScannerMode(change: ScannerModePolicy<ClientSession>.() -> Unit): Boolean {
+        synchronized(scannerModes) {
+            if (closed.get()) return false
+            val previousDefault = scannerModes.defaultMode
+            scannerModes.change()
+            val effective = scannerModes.effectiveMode
+            if (effective != scannerEngine.currentMode()) {
+                scannerEngine.setMode(effective)
+            } else if (previousDefault == scannerModes.defaultMode) {
+                return false
+            }
+        }
+        // A saved default change still belongs on the wire during a client override.
+        scope.launch { broadcastScannerState() }
+        return true
     }
 
     private fun handleFrame(session: ClientSession, frame: EspHomeFrameCodec.Frame): Boolean {
@@ -512,6 +596,22 @@ class EspHomeApiServer(
                     return false
                 }
                 session.send(EspHomeMessageType.DEVICE_INFO_RESPONSE, buildDeviceInfoResponse())
+                true
+            }
+
+            EspHomeMessageType.DEVICE_CAPABILITIES_REQUEST -> {
+                if (!EspHomeProtoCodec.canParse(frame.payload)) return false
+                session.send(
+                    EspHomeMessageType.DEVICE_CAPABILITIES_RESPONSE,
+                    EspHomeProtoCodec.encodeDeviceCapabilitiesResponse(bluetoothFeatureFlags, macAddress),
+                )
+                true
+            }
+
+            EspHomeMessageType.NOISE_ENCRYPTION_SET_KEY_REQUEST -> {
+                // Keys are managed on the phone. As with a fixed key in ESPHome, reply
+                // with success=false (the protobuf default) instead of leaving the client waiting.
+                session.send(EspHomeMessageType.NOISE_ENCRYPTION_SET_KEY_RESPONSE, EMPTY_PAYLOAD)
                 true
             }
 
@@ -598,6 +698,7 @@ class EspHomeApiServer(
                 }
 
                 session.subscribedAdvertisements = false
+                gattManager.releaseClient(session.gattClient, disconnected = false)
                 log("Client ${session.remoteAddress} unsubscribed BLE advertisements")
                 updateScannerSubscriptionState()
                 sendScannerState(session)
@@ -616,10 +717,11 @@ class EspHomeApiServer(
 
             EspHomeMessageType.BLUETOOTH_SCANNER_SET_MODE_REQUEST -> {
                 val mode = EspHomeProtoCodec.parseScannerMode(frame.payload) ?: return false
-                configuredScannerMode = mode
                 log("Scanner mode set by client ${session.remoteAddress}: ${mode.name.lowercase()}")
-                scannerEngine.setMode(configuredScannerMode)
-                broadcastScannerState()
+                val changed = updateScannerMode {
+                    if (synchronized(clientsLock) { session in clients }) setClientMode(session, mode)
+                }
+                if (!changed) broadcastScannerState()
                 true
             }
 
@@ -642,43 +744,43 @@ class EspHomeApiServer(
 
             EspHomeMessageType.BLUETOOTH_DEVICE_REQUEST -> {
                 val request = EspHomeProtoCodec.parseDeviceRequest(frame.payload) ?: return false
-                gattManager.handleDeviceRequest(request)
+                gattManager.handleDeviceRequest(request, session.gattClient)
                 true
             }
 
             EspHomeMessageType.BLUETOOTH_GATT_GET_SERVICES_REQUEST -> {
                 val address = EspHomeProtoCodec.parseAddress(frame.payload) ?: return false
-                gattManager.handleGetServices(address)
+                gattManager.handleGetServices(address, session.gattClient)
                 true
             }
 
             EspHomeMessageType.BLUETOOTH_GATT_READ_REQUEST -> {
                 val request = EspHomeProtoCodec.parseAddressHandle(frame.payload) ?: return false
-                gattManager.handleRead(request)
+                gattManager.handleRead(request, session.gattClient)
                 true
             }
 
             EspHomeMessageType.BLUETOOTH_GATT_WRITE_REQUEST -> {
                 val request = EspHomeProtoCodec.parseGattWriteRequest(frame.payload) ?: return false
-                gattManager.handleWrite(request)
+                gattManager.handleWrite(request, session.gattClient)
                 true
             }
 
             EspHomeMessageType.BLUETOOTH_GATT_READ_DESCRIPTOR_REQUEST -> {
                 val request = EspHomeProtoCodec.parseAddressHandle(frame.payload) ?: return false
-                gattManager.handleReadDescriptor(request)
+                gattManager.handleReadDescriptor(request, session.gattClient)
                 true
             }
 
             EspHomeMessageType.BLUETOOTH_GATT_WRITE_DESCRIPTOR_REQUEST -> {
                 val request = EspHomeProtoCodec.parseGattWriteDescriptorRequest(frame.payload) ?: return false
-                gattManager.handleWriteDescriptor(request)
+                gattManager.handleWriteDescriptor(request, session.gattClient)
                 true
             }
 
             EspHomeMessageType.BLUETOOTH_GATT_NOTIFY_REQUEST -> {
                 val request = EspHomeProtoCodec.parseGattNotifyRequest(frame.payload) ?: return false
-                gattManager.handleNotify(request)
+                gattManager.handleNotify(request, session.gattClient)
                 true
             }
 
@@ -721,9 +823,9 @@ class EspHomeApiServer(
     }
 
     /** Restarts a paused scan, unless the server is closed or no client wants advertisements. */
-    private fun resumeScanning(pauseToken: BluetoothScanPauseToken): Boolean {
+    private fun resumeScanning(pauseToken: BluetoothScanPauseToken): Boolean = synchronized(scannerEngine) {
         val hasSubscribers = synchronized(clientsLock) { clients.any { it.subscribedAdvertisements } }
-        return scannerEngine.releasePause(pauseToken, !closed.get() && hasSubscribers)
+        scannerEngine.releasePause(pauseToken, !closed.get() && hasSubscribers)
     }
 
     /**
@@ -770,7 +872,7 @@ class EspHomeApiServer(
             }
 
             is BluetoothGattProxyManager.Event.DeviceConnection -> {
-                if (!event.connected) {
+                if (event.linkReleased) {
                     clearAdvertisementRuntimeStateForAddress(event.address)
                 }
 
@@ -782,7 +884,7 @@ class EspHomeApiServer(
                         mtu = event.mtu,
                         error = event.error,
                     ),
-                ) { true }
+                ) { it.gattClient in event.recipients }
             }
 
             is BluetoothGattProxyManager.Event.DevicePairing -> {
@@ -793,7 +895,7 @@ class EspHomeApiServer(
                         paired = event.paired,
                         error = event.error,
                     ),
-                ) { true }
+                ) { it.gattClient === event.client }
             }
 
             is BluetoothGattProxyManager.Event.DeviceUnpairing -> {
@@ -804,7 +906,7 @@ class EspHomeApiServer(
                         success = event.success,
                         error = event.error,
                     ),
-                ) { true }
+                ) { it.gattClient === event.client }
             }
 
             is BluetoothGattProxyManager.Event.DeviceClearCache -> {
@@ -815,7 +917,7 @@ class EspHomeApiServer(
                         success = event.success,
                         error = event.error,
                     ),
-                ) { true }
+                ) { it.gattClient === event.client }
             }
 
             is BluetoothGattProxyManager.Event.ConnectionsChanged -> {
@@ -832,12 +934,12 @@ class EspHomeApiServer(
                     broadcast(
                         typeId = EspHomeMessageType.BLUETOOTH_GATT_GET_SERVICES_RESPONSE,
                         payload = payload,
-                    ) { true }
+                    ) { it.gattClient in event.recipients }
                 }
                 broadcast(
                     typeId = EspHomeMessageType.BLUETOOTH_GATT_GET_SERVICES_DONE_RESPONSE,
                     payload = EspHomeProtoCodec.encodeGattGetServicesDoneResponse(event.address),
-                ) { true }
+                ) { it.gattClient in event.recipients }
             }
 
             is BluetoothGattProxyManager.Event.GattRead -> {
@@ -848,7 +950,7 @@ class EspHomeApiServer(
                         handle = event.handle,
                         data = event.data,
                     ),
-                ) { true }
+                ) { it.gattClient === event.client }
             }
 
             is BluetoothGattProxyManager.Event.GattWrite -> {
@@ -858,7 +960,7 @@ class EspHomeApiServer(
                         address = event.address,
                         handle = event.handle,
                     ),
-                ) { true }
+                ) { it.gattClient === event.client }
             }
 
             is BluetoothGattProxyManager.Event.GattNotify -> {
@@ -868,7 +970,7 @@ class EspHomeApiServer(
                         address = event.address,
                         handle = event.handle,
                     ),
-                ) { true }
+                ) { it.gattClient === event.client }
             }
 
             is BluetoothGattProxyManager.Event.GattNotifyData -> {
@@ -879,7 +981,7 @@ class EspHomeApiServer(
                         handle = event.handle,
                         data = event.data,
                     ),
-                ) { true }
+                ) { it.gattClient in event.recipients }
             }
 
             is BluetoothGattProxyManager.Event.GattError -> {
@@ -890,21 +992,20 @@ class EspHomeApiServer(
                         handle = event.handle,
                         error = event.error,
                     ),
-                ) { true }
+                ) { it.gattClient === event.client }
             }
         }
     }
 
-    private fun updateScannerSubscriptionState() {
+    // Recount under the same lock as start/stop. A new subscription may have arrived
+    // over Wi-Fi while the previous VPN connection was being torn down.
+    private fun updateScannerSubscriptionState(): Unit = synchronized(scannerEngine) {
         if (closed.get()) return
-        val (subscriberCount, shouldRun) = synchronized(clientsLock) {
-            val count = clients.count { it.subscribedAdvertisements }
-            count to (count > 0)
-        }
+        val subscriberCount = synchronized(clientsLock) { clients.count { it.subscribedAdvertisements } }
 
-        if (shouldRun) {
-            log("BLE advertisement subscribers=$subscriberCount, starting scanner (${configuredScannerMode.name.lowercase()})")
-            scannerEngine.start(configuredScannerMode)
+        if (subscriberCount > 0) {
+            log("BLE advertisement subscribers=$subscriberCount, starting scanner (${scannerEngine.currentMode().name.lowercase()})")
+            scannerEngine.start()
         } else {
             log("BLE advertisement subscribers=0, stopping scanner")
             scannerEngine.stop()
@@ -938,20 +1039,34 @@ class EspHomeApiServer(
     }
 
     private fun broadcastScannerState() {
-        val payload = buildScannerStateResponse()
-        broadcast(EspHomeMessageType.BLUETOOTH_SCANNER_STATE_RESPONSE, payload) { it.subscribedAdvertisements }
+        val subscribers = synchronized(clientsLock) { clients.filter { it.subscribedAdvertisements } }
+        for (session in subscribers) {
+            // Take the snapshot in send order. A blocked first client must not cause
+            // an old mode to be delivered to a second client after a newer update.
+            synchronized(session.writer) {
+                if (session.subscribedAdvertisements) {
+                    sendToSession(session, EspHomeMessageType.BLUETOOTH_SCANNER_STATE_RESPONSE, buildScannerStateResponse())
+                }
+            }
+        }
     }
 
-    private fun sendScannerState(session: ClientSession) {
+    private fun sendScannerState(session: ClientSession) = synchronized(session.writer) {
         session.send(EspHomeMessageType.BLUETOOTH_SCANNER_STATE_RESPONSE, buildScannerStateResponse())
     }
 
-    private fun buildScannerStateResponse(): ByteArray {
-        return EspHomeProtoCodec.encodeScannerStateResponse(
+    private fun buildScannerStateResponse(): ByteArray = synchronized(scannerModes) {
+        EspHomeProtoCodec.encodeScannerStateResponse(
             scannerState = scannerState,
-            mode = configuredScannerMode,
+            mode = scannerEngine.currentMode(),
+            configuredMode = scannerModes.defaultMode,
         )
     }
+
+    // API 1.15+ reads DeviceCapabilities. Older clients read the same values from DeviceInfo.
+    private val bluetoothFeatureFlags = BluetoothProxyFeatureFlags.activeFeatureFlags(
+        connectionParamsSupported = gattManager.supportsExactConnectionParameters(),
+    )
 
     private fun buildDeviceInfoResponse(): ByteArray {
         val buildManufacturer = Build.MANUFACTURER.orEmpty().ifBlank { "Android" }
@@ -964,15 +1079,18 @@ class EspHomeApiServer(
             legacyBluetoothProxyVersion = 5,
             manufacturer = buildManufacturer,
             friendlyName = settings.friendlyName,
-            bluetoothProxyFeatureFlags = BluetoothProxyFeatureFlags.activeFeatureFlags(
-                connectionParamsSupported = gattManager.supportsExactConnectionParameters(),
-            ),
+            bluetoothProxyFeatureFlags = bluetoothFeatureFlags,
             bluetoothMacAddress = macAddress,
-            apiEncryptionSupported = true,
+            // On a plaintext link this flag prompts Home Assistant to install a key.
+            // Only the phone can configure one. A running Noise listener uses a fixed key.
+            apiEncryptionSupported = noisePsk != null,
         )
     }
 
-    private fun flushPendingAdvertisements() {
+    // The timer and an immediate discovery can fire together. Drain and write in
+    // the same order without holding the BLE callback's queue lock during I/O.
+    private fun flushPendingAdvertisements(): Unit = synchronized(flushLock) {
+        if (closed.get()) return
         val hasSubscribers = synchronized(clientsLock) { clients.any { it.subscribedAdvertisements } }
         if (!hasSubscribers) {
             clearAdvertisementDeliveryState("flush with no subscribers")
@@ -991,14 +1109,16 @@ class EspHomeApiServer(
             return
         }
 
-        val payload = EspHomeProtoCodec.encodeRawAdvertisementsResponse(filtered)
-        broadcast(
-            typeId = EspHomeMessageType.BLUETOOTH_LE_RAW_ADVERTISEMENTS_RESPONSE,
-            payload = payload,
-        ) { it.subscribedAdvertisements }
+        val sent = sendAdvertisementFrames(filtered) { payload ->
+            broadcast(
+                typeId = EspHomeMessageType.BLUETOOTH_LE_RAW_ADVERTISEMENTS_RESPONSE,
+                payload = payload,
+            ) { it.subscribedAdvertisements }
+        }
+        if (sent == 0) return
 
-        ProxyRuntimeState.incrementAdvertisementsForwarded(filtered.size)
-        forwardedAdvertisements += filtered.size.toLong()
+        ProxyRuntimeState.incrementAdvertisementsForwarded(sent)
+        forwardedAdvertisements += sent.toLong()
         if (forwardedAdvertisements == 1L || forwardedAdvertisements % 500L == 0L) {
             log("Forwarded BLE advertisements: $forwardedAdvertisements")
         }
@@ -1093,13 +1213,9 @@ class EspHomeApiServer(
                     continue
                 }
 
-                val payloadHash = advertisement.data.contentHashCode()
+                val fingerprint = advertisement.fingerprint()
                 val last = lastForwardedAdvertisementStateByAddress[advertisement.address]
-                val unchangedPayload = last != null &&
-                    last.payloadHash == payloadHash &&
-                    last.addressType == advertisement.addressType &&
-                    last.name == advertisement.name
-                if (unchangedPayload && now - last.forwardedAtMs < dedupWindowMs) {
+                if (last != null && now - last.forwardedAtMs < dedupWindowMs && last.fingerprint == fingerprint) {
                     deduplicatedAdvertisements += 1
                     shouldLogDedupCount = deduplicatedAdvertisements == 1L || deduplicatedAdvertisements % 500L == 0L
                     continue
@@ -1107,9 +1223,7 @@ class EspHomeApiServer(
 
                 lastForwardedAdvertisementStateByAddress[advertisement.address] = DedupState(
                     forwardedAtMs = now,
-                    payloadHash = payloadHash,
-                    addressType = advertisement.addressType,
-                    name = advertisement.name,
+                    fingerprint = fingerprint,
                 )
                 filtered += advertisement
             }
@@ -1176,43 +1290,14 @@ class EspHomeApiServer(
         }
     }
 
-    private fun enqueuePendingAdvertisementLocked(
-        advertisement: RawAdvertisement,
-        fingerprint: AdvertisementFingerprint,
-    ): Boolean {
-        removePendingAdvertisementByAddressLocked(advertisement.address)
-
-        val existingAddressForFingerprint = pendingFingerprintToAddress[fingerprint]
-        if (existingAddressForFingerprint != null) {
-            removePendingAdvertisementByAddressLocked(existingAddressForFingerprint)
-        }
-
-        var dropped = false
-        if (pendingAdvertisements.size >= MAX_PENDING_ADVERTISEMENTS) {
-            val oldestAddress = pendingAdvertisements.entries.firstOrNull()?.key
-            if (oldestAddress != null) {
-                removePendingAdvertisementByAddressLocked(oldestAddress)
-                dropped = true
-            }
-        }
-
+    private fun enqueuePendingAdvertisementLocked(advertisement: RawAdvertisement): Boolean {
+        // Replacing a reading must keep its place in the queue. Moving an active
+        // sensor to the back on every packet can starve it under sustained load.
+        val dropped = pendingAdvertisements.size >= MAX_PENDING_ADVERTISEMENTS &&
+            !pendingAdvertisements.containsKey(advertisement.address)
+        if (dropped) pendingAdvertisements.remove(pendingAdvertisements.keys.first())
         pendingAdvertisements[advertisement.address] = advertisement
-        pendingAddressToFingerprint[advertisement.address] = fingerprint
-        pendingFingerprintToAddress[fingerprint] = advertisement.address
         return dropped
-    }
-
-    private fun removePendingAdvertisementByAddressLocked(address: Long) {
-        val removed = pendingAdvertisements.remove(address) ?: return
-        val fingerprint = pendingAddressToFingerprint.remove(address)
-        if (fingerprint != null && pendingFingerprintToAddress[fingerprint] == address) {
-            pendingFingerprintToAddress.remove(fingerprint)
-        } else if (fingerprint == null) {
-            val recoveredFingerprint = removed.fingerprint()
-            if (pendingFingerprintToAddress[recoveredFingerprint] == address) {
-                pendingFingerprintToAddress.remove(recoveredFingerprint)
-            }
-        }
     }
 
     private fun drainPendingAdvertisementsLocked(): List<RawAdvertisement> {
@@ -1222,22 +1307,22 @@ class EspHomeApiServer(
         val addressesToDrain = pendingAdvertisements.keys.take(ADVERTISEMENT_BATCH_SIZE)
         val drained = ArrayList<RawAdvertisement>(addressesToDrain.size)
         for (address in addressesToDrain) {
-            val pending = pendingAdvertisements[address] ?: continue
-            drained += pending
-            removePendingAdvertisementByAddressLocked(address)
+            pendingAdvertisements.remove(address)?.let { drained += it }
         }
         return drained
     }
 
-    private fun broadcast(typeId: Int, payload: ByteArray, filter: (ClientSession) -> Boolean) {
+    private fun broadcast(typeId: Int, payload: ByteArray, filter: (ClientSession) -> Boolean): Boolean {
         val sessions = synchronized(clientsLock) { clients.filter(filter) }
+        var sent = false
         for (session in sessions) {
-            sendToSession(session, typeId, payload)
+            if (sendToSession(session, typeId, payload)) sent = true
         }
+        return sent
     }
 
-    private fun sendToSession(session: ClientSession, typeId: Int, payload: ByteArray) {
-        runCatching {
+    private fun sendToSession(session: ClientSession, typeId: Int, payload: ByteArray): Boolean {
+        return runCatching {
             session.send(typeId, payload)
         }.onFailure {
             log(
@@ -1246,7 +1331,7 @@ class EspHomeApiServer(
             )
             session.closeQuietly()
             unregisterClient(session)
-        }
+        }.isSuccess
     }
 
     private class ClientSession(
@@ -1257,12 +1342,12 @@ class EspHomeApiServer(
         @Volatile var subscribedConnectionsFree: Boolean = false,
         @Volatile var subscribedHomeassistantServices: Boolean = false,
     ) : Closeable {
-        private val writeLock = Any()
+        val writer = EspHomeFrameWriter(transport, SystemClock::elapsedRealtime)
+        val keepalive = EspHomeKeepalive(SystemClock::elapsedRealtime)
+        val gattClient = GattClient()
 
         fun send(typeId: Int, payload: ByteArray) {
-            synchronized(writeLock) {
-                transport.writeFrame(typeId, payload)
-            }
+            writer.send(typeId, payload)
         }
 
         override fun close() {
@@ -1293,8 +1378,6 @@ class EspHomeApiServer(
     private fun resetAdvertisementRuntimeState() {
         synchronized(pendingAdvertisementsLock) {
             pendingAdvertisements.clear()
-            pendingFingerprintToAddress.clear()
-            pendingAddressToFingerprint.clear()
             lastObservedAtByFingerprint.clear()
         }
         synchronized(dedupLock) {
@@ -1324,8 +1407,6 @@ class EspHomeApiServer(
         val pendingCount = synchronized(pendingAdvertisementsLock) {
             val count = pendingAdvertisements.size
             pendingAdvertisements.clear()
-            pendingFingerprintToAddress.clear()
-            pendingAddressToFingerprint.clear()
             lastObservedAtByFingerprint.clear()
             count
         }
@@ -1343,8 +1424,7 @@ class EspHomeApiServer(
     private fun clearAdvertisementRuntimeStateForAddress(address: Long) {
         var removedObservedFingerprints = 0
         val removedPending = synchronized(pendingAdvertisementsLock) {
-            val hadPending = pendingAdvertisements.containsKey(address)
-            removePendingAdvertisementByAddressLocked(address)
+            val hadPending = pendingAdvertisements.remove(address) != null
 
             val iterator = lastObservedAtByFingerprint.entries.iterator()
             while (iterator.hasNext()) {
@@ -1374,7 +1454,8 @@ class EspHomeApiServer(
     }
 
     private fun restartScannerForRecovery(reason: String, nowMs: Long): Boolean {
-        if (closed.get()) return false
+        if (closed.get() || !scannerEngine.isRunning()) return false
+        if (synchronized(clientsLock) { clients.none { it.subscribedAdvertisements } }) return false
         if (nowMs - lastScannerRecoveryAtMs < MIN_SCANNER_RECOVERY_INTERVAL_MS) {
             return false
         }
@@ -1382,7 +1463,7 @@ class EspHomeApiServer(
 
         log("$reason; restarting scanner")
         scannerEngine.stop()
-        val started = scannerEngine.start(configuredScannerMode)
+        val started = scannerEngine.start()
         if (!started) {
             log("Scanner recovery restart failed")
             return false
@@ -1591,6 +1672,21 @@ class EspHomeApiServer(
         private val EMPTY_PAYLOAD = ByteArray(0)
         private val REQUIRES_ENCRYPTION_HINT_FRAME = byteArrayOf(0x01, 0x00, 0x00)
 
+        // The throttle can release many addresses at once, even on an empty input batch.
+        internal fun sendAdvertisementFrames(
+            readings: List<RawAdvertisement>,
+            send: (ByteArray) -> Boolean,
+        ): Int {
+            var sent = 0
+            while (sent < readings.size) {
+                val end = minOf(sent + ADVERTISEMENT_BATCH_SIZE, readings.size)
+                val payload = EspHomeProtoCodec.encodeRawAdvertisementsResponse(readings.subList(sent, end))
+                if (!send(payload)) break
+                sent = end
+            }
+            return sent
+        }
+
         private fun decodeNoisePsk(encodedPsk: String): ByteArray? {
             if (encodedPsk.isBlank()) {
                 return null
@@ -1628,6 +1724,10 @@ class EspHomeApiServer(
                 EspHomeMessageType.PING_RESPONSE -> "PING_RESPONSE(8)"
                 EspHomeMessageType.DEVICE_INFO_REQUEST -> "DEVICE_INFO_REQUEST(9)"
                 EspHomeMessageType.DEVICE_INFO_RESPONSE -> "DEVICE_INFO_RESPONSE(10)"
+                EspHomeMessageType.DEVICE_CAPABILITIES_REQUEST -> "DEVICE_CAPABILITIES_REQUEST(149)"
+                EspHomeMessageType.DEVICE_CAPABILITIES_RESPONSE -> "DEVICE_CAPABILITIES_RESPONSE(150)"
+                EspHomeMessageType.NOISE_ENCRYPTION_SET_KEY_REQUEST -> "NOISE_ENCRYPTION_SET_KEY_REQUEST(124)"
+                EspHomeMessageType.NOISE_ENCRYPTION_SET_KEY_RESPONSE -> "NOISE_ENCRYPTION_SET_KEY_RESPONSE(125)"
                 EspHomeMessageType.LIST_ENTITIES_REQUEST -> "LIST_ENTITIES_REQUEST(11)"
                 EspHomeMessageType.LIST_ENTITIES_TEXT_SENSOR_RESPONSE -> "LIST_ENTITIES_TEXT_SENSOR_RESPONSE(18)"
                 EspHomeMessageType.LIST_ENTITIES_DONE_RESPONSE -> "LIST_ENTITIES_DONE_RESPONSE(19)"
@@ -1701,9 +1801,7 @@ class EspHomeApiServer(
 
     private data class DedupState(
         val forwardedAtMs: Long,
-        val payloadHash: Int,
-        val addressType: Int,
-        val name: String?,
+        val fingerprint: RawAdvertisement,
     )
 
     private data class DiscoveryThrottleState(
@@ -1712,29 +1810,10 @@ class EspHomeApiServer(
         var pendingAdvertisement: RawAdvertisement?,
     )
 
-    private data class AdvertisementFingerprint(
-        val address: Long,
-        val payloadHash: Int,
-        val payloadSize: Int,
-        val addressType: Int,
-        val name: String?,
-    )
-
     private data class PendingQueueStats(
         val pendingSize: Int,
         val pendingCapacity: Int,
         val pendingUtilizationPercent: Int,
         val observedFingerprintCount: Int,
     )
-
-    private fun RawAdvertisement.fingerprint(): AdvertisementFingerprint {
-        return AdvertisementFingerprint(
-            address = address,
-            payloadHash = data.contentHashCode(),
-            payloadSize = data.size,
-            addressType = addressType,
-            name = name,
-        )
-    }
-
 }

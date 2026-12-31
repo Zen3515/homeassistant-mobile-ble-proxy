@@ -7,6 +7,7 @@ import java.security.SecureRandom
 import java.util.Locale
 
 object ProxyIdentity {
+    @Synchronized
     fun stableMacAddress(context: Context): String {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val existing = prefs.getString(KEY_STABLE_MAC, null)
@@ -25,6 +26,7 @@ object ProxyIdentity {
         return generated
     }
 
+    @Synchronized
     fun stableNoisePsk(context: Context): String {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val existing = prefs.getString(KEY_STABLE_NOISE_PSK, null)
@@ -53,7 +55,7 @@ object ProxyIdentity {
             .replace("-", "")
             .trim()
 
-        if (clean.length != 12 || clean.any { !it.isDigit() && it.lowercaseChar() !in 'a'..'f' }) {
+        if (clean.length != 12 || clean.any { it !in '0'..'9' && it !in 'a'..'f' && it !in 'A'..'F' }) {
             return null
         }
 

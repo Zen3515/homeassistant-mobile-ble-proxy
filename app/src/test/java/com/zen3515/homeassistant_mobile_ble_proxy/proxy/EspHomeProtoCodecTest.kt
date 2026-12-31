@@ -14,6 +14,48 @@ import java.io.ByteArrayOutputStream
 import java.util.UUID
 
 class EspHomeProtoCodecTest {
+    @Test
+    fun `rejects stray end groups but skips complete unknown fields`() {
+        assertFalse(EspHomeProtoCodec.canParse(byteArrayOf(0x0c)))
+        assertNull(EspHomeProtoCodec.parseScannerMode(byteArrayOf(8, 1, 0x14)))
+        val futureField = byteArrayOf(8, 1, 0x12, 2, 0, 0)
+        assertTrue(EspHomeProtoCodec.canParse(futureField))
+        assertEquals(ScannerMode.ACTIVE, EspHomeProtoCodec.parseScannerMode(futureField))
+    }
+
+    @Test
+    fun `rejects wrong wire types and invalid nested service arguments`() {
+        assertNull(EspHomeProtoCodec.parseScannerMode(byteArrayOf(10, 0)))
+        assertNull(EspHomeProtoCodec.parseGattWriteRequest(byteArrayOf(8, 1, 16, 2, 32, 0)))
+        assertNull(EspHomeProtoCodec.parseExecuteServiceRequest(byteArrayOf(13, 1, 0, 0, 0, 18, 1, 8)))
+    }
+
+    @Test
+    fun `device capabilities advertise only Bluetooth with the supported feature bits and proxy MAC`() {
+        val mac = "AA:BB:CC:DD:EE:FF"
+        // DeviceCapabilitiesResponse.bluetooth_proxy { feature_flags: 127, mac_address: ... }
+        val expected = byteArrayOf(0x0a, 21, 0x08, 127, 0x12, 17) + mac.toByteArray()
+        assertArrayEquals(
+            expected,
+            EspHomeProtoCodec.encodeDeviceCapabilitiesResponse(
+                BluetoothProxyFeatureFlags.activeFeatureFlags(connectionParamsSupported = false),
+                mac,
+            ),
+        )
+    }
+
+    @Test
+    fun `scanner state distinguishes the current mode from the configured default`() {
+        val running = RuntimeScannerState.RUNNING
+        assertArrayEquals(
+            byteArrayOf(8, 2, 16, 0, 24, 1),
+            EspHomeProtoCodec.encodeScannerStateResponse(running, ScannerMode.PASSIVE, ScannerMode.ACTIVE),
+        )
+        assertArrayEquals(
+            byteArrayOf(8, 2, 16, 1, 24, 0),
+            EspHomeProtoCodec.encodeScannerStateResponse(running, ScannerMode.ACTIVE, ScannerMode.PASSIVE),
+        )
+    }
 
     @Test
     fun `parseScannerMode reads passive and active`() {

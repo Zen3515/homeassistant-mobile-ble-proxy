@@ -129,7 +129,7 @@ private fun ProxyScreen(
     editor: ProxyEditorState,
     onProxyEnabled: (Boolean) -> Unit,
     onAutoStartOnBootChange: (Boolean) -> Unit,
-    onSaveSettings: (ProxySettings) -> Unit,
+    onSaveSettings: (ProxySettings, ProxySettings?) -> Unit,
     onClearRuntimeLogs: () -> Unit,
     onClearLastCrashReport: () -> Unit,
 ) {
@@ -261,7 +261,7 @@ private fun ProxyScreen(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        onSaveSettings(pending)
+                        onSaveSettings(pending, null)
                         pendingImportedSettings = null
                         Toast.makeText(context, "Config imported.", Toast.LENGTH_SHORT).show()
                     },
@@ -291,7 +291,7 @@ private fun ProxyScreen(
                 onNavigate = { detail = it },
                 onBack = back,
                 onSave = {
-                    onSaveSettings(editor.editedSettings())
+                    onSaveSettings(editor.editedSettings(), editor.baseline)
                     back()
                 },
             )

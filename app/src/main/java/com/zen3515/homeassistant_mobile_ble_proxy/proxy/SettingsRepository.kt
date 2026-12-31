@@ -1,6 +1,8 @@
 package com.zen3515.homeassistant_mobile_ble_proxy.proxy
 
 import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
@@ -13,7 +15,17 @@ import org.json.JSONObject
 
 private val Context.dataStore by preferencesDataStore(name = "proxy_settings")
 
-class SettingsRepository(private val context: Context) {
+class SettingsRepository internal constructor(
+    private val store: DataStore<Preferences>,
+    private val defaultMac: () -> String,
+    private val defaultNoisePsk: () -> String,
+) {
+    constructor(context: Context) : this(
+        context.dataStore,
+        { ProxyIdentity.stableMacAddress(context) },
+        { ProxyIdentity.stableNoisePsk(context) },
+    )
+
     private object Keys {
         val nodeName = stringPreferencesKey("node_name")
         val friendlyName = stringPreferencesKey("friendly_name")
@@ -38,16 +50,13 @@ class SettingsRepository(private val context: Context) {
         val managedTargetDevices = stringPreferencesKey("managed_target_devices")
     }
 
-    val settings: Flow<ProxySettings> = context.dataStore.data.map { prefs ->
-        val generatedMac = ProxyIdentity.stableMacAddress(context)
-        val generatedNoisePsk = ProxyIdentity.stableNoisePsk(context)
-
+    val settings: Flow<ProxySettings> = store.data.map { prefs ->
         ProxySettings(
             nodeName = prefs[Keys.nodeName] ?: ProxySettings().nodeName,
             friendlyName = prefs[Keys.friendlyName] ?: ProxySettings().friendlyName,
             apiPort = (prefs[Keys.apiPort] ?: ProxySettings().apiPort).coerceIn(1024, 65535),
-            bluetoothMacOverride = prefs[Keys.bluetoothMacOverride].takeUnless { it.isNullOrBlank() } ?: generatedMac,
-            espHomeApiEncryptionKey = prefs[Keys.espHomeApiEncryptionKey] ?: generatedNoisePsk,
+            bluetoothMacOverride = prefs[Keys.bluetoothMacOverride].takeUnless { it.isNullOrBlank() } ?: defaultMac(),
+            espHomeApiEncryptionKey = prefs[Keys.espHomeApiEncryptionKey] ?: defaultNoisePsk(),
             verboseGattNotifyDataLogging = prefs[Keys.verboseGattNotifyDataLogging] ?: ProxySettings().verboseGattNotifyDataLogging,
             bleAdvProxyEnabled = prefs[Keys.bleAdvProxyEnabled] ?: ProxySettings().bleAdvProxyEnabled,
             autoStartOnBoot = prefs[Keys.autoStartOnBoot] ?: false,
@@ -80,8 +89,9 @@ class SettingsRepository(private val context: Context) {
         )
     }
 
-    suspend fun save(settings: ProxySettings) {
-        context.dataStore.edit { prefs ->
+    /** An editor supplies its opening snapshot. An import replaces the complete configuration. */
+    suspend fun save(settings: ProxySettings, baseline: ProxySettings? = null) {
+        store.edit { prefs ->
             prefs[Keys.nodeName] = settings.nodeName
             prefs[Keys.friendlyName] = settings.friendlyName
             prefs[Keys.apiPort] = settings.apiPort
@@ -89,7 +99,9 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.espHomeApiEncryptionKey] = settings.espHomeApiEncryptionKey
             prefs[Keys.verboseGattNotifyDataLogging] = settings.verboseGattNotifyDataLogging
             prefs[Keys.bleAdvProxyEnabled] = settings.bleAdvProxyEnabled
-            prefs[Keys.autoStartOnBoot] = settings.autoStartOnBoot
+            if (baseline == null || baseline.autoStartOnBoot != settings.autoStartOnBoot) {
+                prefs[Keys.autoStartOnBoot] = settings.autoStartOnBoot
+            }
             prefs[Keys.scannerMode] = settings.scannerMode.name
             prefs[Keys.advertisementFlushIntervalMs] = settings.advertisementFlushIntervalMs
             prefs[Keys.advertisementDedupWindowMs] = settings.advertisementDedupWindowMs
@@ -100,8 +112,45 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.nsdTransportOrder] = encodeNsdTransportOrder(settings.nsdTransportOrder)
             prefs[Keys.advertisementFilters] = encodeAdvertisementFilters(settings.advertisementFilters)
             prefs[Keys.autoAddMatchedDevicesToLockScreenTargets] = settings.autoAddMatchedDevicesToLockScreenTargets
-            prefs[Keys.managedTargetDevices] = encodeManagedTargetDevices(settings.managedTargetDevices)
+            val targets = settings.managedTargetDevices
+            if (baseline == null) {
+                prefs[Keys.managedTargetDevices] = encodeManagedTargetDevices(targets)
+            } else if (targets != baseline.managedTargetDevices) {
+                // Keep discoveries made while editing, without undoing a manual deletion
+                // or adding a second entry for a MAC the user just configured.
+                val knownIds = baseline.managedTargetDevices.mapTo(hashSetOf()) { it.id }
+                targets.mapTo(knownIds) { it.id }
+                val configuredMacs = targets.mapNotNullTo(hashSetOf()) { ProxyIdentity.normalizeMacAddress(it.macAddress) }
+                val additions = decodeManagedTargetDevices(prefs[Keys.managedTargetDevices]).filter {
+                    it.id !in knownIds && ProxyIdentity.normalizeMacAddress(it.macAddress) !in configuredMacs
+                }
+                prefs[Keys.managedTargetDevices] = encodeManagedTargetDevices(targets + additions)
+            }
         }
+    }
+
+    suspend fun setAutoStartOnBoot(enabled: Boolean) {
+        store.edit { it[Keys.autoStartOnBoot] = enabled }
+    }
+
+    /** Merge into the latest saved list. A queued discovery must never restore an older configuration. */
+    internal suspend fun addLearnedTarget(
+        target: ManagedTargetDevice,
+        matchedFilters: List<AdvertisementFilterRule>,
+    ): Boolean {
+        val mac = ProxyIdentity.normalizeMacAddress(target.macAddress) ?: return false
+        var added = false
+        store.edit { prefs ->
+            if (prefs[Keys.autoAddMatchedDevicesToLockScreenTargets] != true) return@edit
+            if (matchedFilters.none { it.enabled } ||
+                decodeAdvertisementFilters(prefs[Keys.advertisementFilters]) != matchedFilters
+            ) return@edit
+            val current = decodeManagedTargetDevices(prefs[Keys.managedTargetDevices])
+            if (current.any { ProxyIdentity.normalizeMacAddress(it.macAddress) == mac }) return@edit
+            prefs[Keys.managedTargetDevices] = encodeManagedTargetDevices(current + target.copy(macAddress = mac))
+            added = true
+        }
+        return added
     }
 
     private fun decodeAdvertisementFilters(serialized: String?): List<AdvertisementFilterRule> {

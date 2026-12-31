@@ -21,6 +21,7 @@ enum class RuntimeScannerState {
 data class ProxyRuntimeSnapshot(
     val serviceRunning: Boolean = false,
     val scannerState: RuntimeScannerState = RuntimeScannerState.IDLE,
+    val activeScannerMode: ScannerMode? = null,
     val desiredScanProfile: ScanProfile? = null,
     val activeScanProfile: ScanProfile? = null,
     val clientCount: Int = 0,
@@ -51,8 +52,13 @@ object ProxyRuntimeState {
         }
     }
 
-    fun setScannerState(state: RuntimeScannerState) {
-        update { it.copy(scannerState = state) }
+    fun setScannerState(state: RuntimeScannerState, mode: ScannerMode? = null) {
+        update {
+            it.copy(
+                scannerState = state,
+                activeScannerMode = mode.takeIf { state == RuntimeScannerState.RUNNING },
+            )
+        }
     }
 
     fun setDesiredScanProfile(profile: ScanProfile?) {
@@ -108,6 +114,7 @@ object ProxyRuntimeState {
                 advertisementsForwarded = 0,
                 clientCount = 0,
                 scannerState = RuntimeScannerState.IDLE,
+                activeScannerMode = null,
                 desiredScanProfile = null,
                 activeScanProfile = null,
                 lastError = null,

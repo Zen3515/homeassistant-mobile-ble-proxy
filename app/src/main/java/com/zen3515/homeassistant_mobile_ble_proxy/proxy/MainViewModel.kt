@@ -46,7 +46,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         MainUiState(settings = initialSettings, runtime = ProxyRuntimeState.state.value),
     )
 
-    fun saveSettings(settings: ProxySettings) {
+    fun saveSettings(settings: ProxySettings, baseline: ProxySettings?) {
         val sanitizedNodeName = settings.nodeName
             .filter { it.isLetterOrDigit() || it == '_' || it == '-' }
             .ifBlank { ProxySettings().nodeName }
@@ -107,20 +107,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return@mapNotNull null
                 }
                 sanitizedTarget
-            }.distinctBy { target ->
-                val macKey = target.macAddress.ifBlank { "-" }
-                val nameKey = target.name.lowercase()
-                "$macKey|$nameKey"
-            },
+            }.distinctBy { it.copy(id = "") },
         )
 
         viewModelScope.launch {
-            settingsRepository.save(sanitizedSettings)
+            settingsRepository.save(sanitizedSettings, baseline)
         }
     }
 
     fun setAutoStartOnBoot(enabled: Boolean) {
-        updateSettings { it.copy(autoStartOnBoot = enabled) }
+        viewModelScope.launch { settingsRepository.setAutoStartOnBoot(enabled) }
     }
 
     fun setProxyEnabled(enabled: Boolean) {
@@ -137,11 +133,5 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearLastCrashReport() {
         CrashDiagnostics.clearLastReport()
-    }
-
-    private fun updateSettings(transform: (ProxySettings) -> ProxySettings) {
-        viewModelScope.launch {
-            settingsRepository.save(transform(settings.value))
-        }
     }
 }

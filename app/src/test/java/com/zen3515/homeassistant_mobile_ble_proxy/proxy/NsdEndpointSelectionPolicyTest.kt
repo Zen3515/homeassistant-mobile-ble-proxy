@@ -74,6 +74,20 @@ class NsdEndpointSelectionPolicyTest {
     }
 
     @Test
+    fun `auto waits if Android has no usable default during a VPN switch`() {
+        val selected = NsdEndpointSelectionPolicy.chooseEndpoint(
+            mode = NsdInterfaceMode.AUTO,
+            transportOrder = NsdAdvertiseDefaults.transportOrder,
+            candidates = listOf(
+                candidate("cellular", NsdAdvertiseTransport.CELLULAR, isActive = false),
+                candidate("wifi", NsdAdvertiseTransport.WIFI, isActive = false),
+            ),
+        )
+
+        assertNull(selected)
+    }
+
+    @Test
     fun `auto mode keeps active network preference`() {
         val selected = NsdEndpointSelectionPolicy.chooseEndpoint(
             mode = NsdInterfaceMode.AUTO,

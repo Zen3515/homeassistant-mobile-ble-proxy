@@ -107,13 +107,18 @@ internal fun OverviewScreen(
                 ActionRow(
                     icon = Icons.Outlined.Radar,
                     title = runtime.scannerState.name.displayName(),
-                    subtitle = "${settings.scannerMode.name.displayName()} scanning",
+                    subtitle = runtime.activeScannerMode?.let { "${it.name.displayName()} scanning" }
+                        ?: "${settings.scannerMode.name.displayName()} by default",
                     onClick = { expanded = !expanded },
                     trailing = { ExpandIcon(expanded) },
                 )
                 if (expanded) {
                     GroupDivider()
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Detail("App default", settings.scannerMode.name.displayName())
+                        if (runtime.activeScannerMode != null && runtime.activeScannerMode != settings.scannerMode) {
+                            Text("A connected ESPHome client changed the scan mode.", style = MaterialTheme.typography.bodySmall)
+                        }
                         Detail("Desired profile", runtime.desiredScanProfile?.name?.displayName() ?: "None")
                         Detail("Active profile", runtime.activeScanProfile?.name?.displayName() ?: "None")
                     }

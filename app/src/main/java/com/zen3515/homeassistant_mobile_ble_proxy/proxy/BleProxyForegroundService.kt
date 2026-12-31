@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.bluetooth.BluetoothAdapter
 import android.content.BroadcastReceiver
 import android.content.Intent
 import android.content.IntentFilter
@@ -36,12 +37,14 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.IOException
 import java.util.UUID
 
 class BleProxyForegroundService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val settingsRepository by lazy { SettingsRepository(applicationContext) }
     private val settingsMutationLock = Any()
+    private val pendingTargetAddresses = mutableSetOf<String>()
     private val lifecycleCoordinator = ServiceLifecycleCoordinator()
 
     @Volatile
@@ -60,6 +63,7 @@ class BleProxyForegroundService : Service() {
     private var settingsSyncJob: Job? = null
     private var startupJob: Job? = null
     private var screenReceiver: BroadcastReceiver? = null
+    private var bluetoothReceiver: BroadcastReceiver? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -242,7 +246,7 @@ class BleProxyForegroundService : Service() {
                     apiServer?.publishAdvertisement(advertisement)
                 },
                 onStateChanged = { state ->
-                    ProxyRuntimeState.setScannerState(state)
+                    ProxyRuntimeState.setScannerState(state, scannerEngine?.currentMode())
                     logRuntime("Scanner state: ${state.name.lowercase()}")
                     apiServer?.onScannerStateChanged(state)
                     updateNotification("Scanner: ${state.name.lowercase()}")
@@ -274,6 +278,7 @@ class BleProxyForegroundService : Service() {
                 },
             )
 
+            val activeFilters = currentSettings.advertisementFilters
             val server = EspHomeApiServer(
                 context = applicationContext,
                 settings = currentSettings,
@@ -285,7 +290,7 @@ class BleProxyForegroundService : Service() {
                     }
                 },
                 onAdvertisementMatchedFilters = { advertisement ->
-                    handleMatchedAdvertisementForLockScreenTargets(advertisement)
+                    handleMatchedAdvertisementForLockScreenTargets(advertisement, activeFilters)
                 },
                 onError = { message ->
                     ProxyRuntimeState.setError(message)
@@ -297,6 +302,7 @@ class BleProxyForegroundService : Service() {
                 },
             )
             apiServer = server
+            registerBluetoothReceiver()
             val port = server.start()
             CrashDiagnostics.recordLifecycle("service startup server-bound startId=$startId")
             listeningPort = port
@@ -352,6 +358,8 @@ class BleProxyForegroundService : Service() {
 
         val server = apiServer
         apiServer = null
+        bluetoothReceiver?.let { runCatching { unregisterReceiver(it) } }
+        bluetoothReceiver = null
         runCatching { server?.stop() }.onFailure { error ->
             logRuntime("API server teardown failed: ${error.message ?: error.javaClass.simpleName}")
         }
@@ -402,6 +410,9 @@ class BleProxyForegroundService : Service() {
 
     private fun startSettingsSync() {
         settingsSyncJob?.cancel()
+        // Only the network selection changes live. The name and encryption mode
+        // advertised by mDNS must still match the listener until it restarts.
+        val listenerSettings = currentSettings
         settingsSyncJob = scope.launch {
             settingsRepository.settings.collectLatest { updatedSettings ->
                 val previousSettings = synchronized(settingsMutationLock) {
@@ -412,19 +423,22 @@ class BleProxyForegroundService : Service() {
 
                 val scanner = scannerEngine
                 scanner?.updateManagedTargetDevices(updatedSettings.managedTargetDevices)
+                if (previousSettings.scannerMode != updatedSettings.scannerMode) {
+                    apiServer?.updateDefaultScannerMode(updatedSettings.scannerMode)
+                }
 
-                val previousTargetFilters = previousSettings.managedTargetDevices
-                val currentTargetFilters = updatedSettings.managedTargetDevices
-                val targetsChanged = previousTargetFilters != currentTargetFilters
-                if (targetsChanged) {
+                val oldTargets = previousSettings.managedTargetDevices
+                val newTargets = updatedSettings.managedTargetDevices
+                if (oldTargets != newTargets &&
+                    LockScreenFilter.forTargets(oldTargets).toSet() != LockScreenFilter.forTargets(newTargets).toSet()
+                ) {
                     reconcileScannerProfile(
                         reason = "managed_target_settings_updated",
                         forceRestartIfSameProfile = true,
                     )
                 }
 
-                val nsdSettingsChanged = previousSettings.nodeName != updatedSettings.nodeName ||
-                    previousSettings.nsdInterfaceMode != updatedSettings.nsdInterfaceMode ||
+                val nsdSettingsChanged = previousSettings.nsdInterfaceMode != updatedSettings.nsdInterfaceMode ||
                     previousSettings.nsdTransportOrder != updatedSettings.nsdTransportOrder
                 val port = listeningPort
                 if (nsdSettingsChanged && port > 0) {
@@ -433,7 +447,11 @@ class BleProxyForegroundService : Service() {
                             "(mode=${updatedSettings.nsdInterfaceMode.name.lowercase()}, " +
                             "order=${updatedSettings.nsdTransportOrder.joinToString(">") { it.name.lowercase() }})",
                     )
-                    nsdAdvertiser?.register(updatedSettings, macAddress, port)
+                    val discoverySettings = listenerSettings.copy(
+                        nsdInterfaceMode = updatedSettings.nsdInterfaceMode,
+                        nsdTransportOrder = updatedSettings.nsdTransportOrder,
+                    )
+                    nsdAdvertiser?.register(discoverySettings, macAddress, port)
                 }
             }
         }
@@ -470,6 +488,31 @@ class BleProxyForegroundService : Service() {
                     logRuntime("Renewed partial WakeLock")
                 }
             }
+        }
+    }
+
+    private fun registerBluetoothReceiver() {
+        if (bluetoothReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: android.content.Context?, intent: Intent?) {
+                if (bluetoothReceiver !== this || intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+                val enabled = when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
+                    BluetoothAdapter.STATE_ON -> true
+                    BluetoothAdapter.STATE_OFF -> false
+                    else -> return
+                }
+                logRuntime("Bluetooth adapter ${if (enabled) "enabled" else "disabled"}")
+                apiServer?.onBluetoothStateChanged(enabled)
+            }
+        }
+        // Bluetooth runs under a separate UID. Only accept its protected system action.
+        try {
+            ContextCompat.registerReceiver(
+                this, receiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED), ContextCompat.RECEIVER_EXPORTED,
+            )
+            bluetoothReceiver = receiver
+        } catch (error: RuntimeException) {
+            logRuntime("Bluetooth state listener unavailable, using scanner watchdog: ${error.message}")
         }
     }
 
@@ -589,47 +632,36 @@ class BleProxyForegroundService : Service() {
         }
     }
 
-    private fun handleMatchedAdvertisementForLockScreenTargets(advertisement: RawAdvertisement) {
-        val updatedSettings = synchronized(settingsMutationLock) {
-            val snapshot = currentSettings
-            if (!snapshot.autoAddMatchedDevicesToLockScreenTargets) {
-                return@synchronized null
-            }
-            if (snapshot.advertisementFilters.none { it.enabled }) {
-                return@synchronized null
-            }
-
-            val normalizedMac = ProxyIdentity.longToMac(advertisement.address)
-            val alreadyTracked = snapshot.managedTargetDevices.any { existing ->
-                ProxyIdentity.normalizeMacAddress(existing.macAddress) == normalizedMac
-            }
-            if (alreadyTracked) {
-                return@synchronized null
-            }
-
-            val updated = snapshot.copy(
-                managedTargetDevices = snapshot.managedTargetDevices + ManagedTargetDevice(
-                    id = UUID.randomUUID().toString(),
-                    macAddress = normalizedMac,
-                    name = advertisement.name.orEmpty().trim(),
-                ),
-            )
-            currentSettings = updated
-            updated
-        } ?: return
-
-        scannerEngine?.updateManagedTargetDevices(updatedSettings.managedTargetDevices)
-        logRuntime(
-            "Added lock-screen scan target from matched advertisement: " +
-                ProxyIdentity.longToMac(advertisement.address) +
-                advertisement.name?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty(),
+    private fun handleMatchedAdvertisementForLockScreenTargets(
+        advertisement: RawAdvertisement,
+        activeFilters: List<AdvertisementFilterRule>,
+    ) {
+        val mac = synchronized(settingsMutationLock) {
+            if (!currentSettings.autoAddMatchedDevicesToLockScreenTargets ||
+                currentSettings.advertisementFilters != activeFilters
+            ) return
+            val address = ProxyIdentity.longToMac(advertisement.address)
+            if (currentSettings.managedTargetDevices.any { ProxyIdentity.normalizeMacAddress(it.macAddress) == address } ||
+                !pendingTargetAddresses.add(address)
+            ) return
+            address
+        }
+        val target = ManagedTargetDevice(
+            id = UUID.randomUUID().toString(),
+            macAddress = mac,
+            name = advertisement.name.orEmpty().trim(),
         )
-        reconcileScannerProfile(
-            reason = "auto_added_lock_screen_target",
-            forceRestartIfSameProfile = true,
-        )
+        // The settings collector applies the committed list, including any concurrent edits.
         scope.launch {
-            settingsRepository.save(updatedSettings)
+            try {
+                if (settingsRepository.addLearnedTarget(target, activeFilters)) {
+                    logRuntime("Added lock-screen scan target from matched advertisement: $mac")
+                }
+            } catch (error: IOException) {
+                logRuntime("Failed to save lock-screen target $mac: ${error.message}")
+            } finally {
+                synchronized(settingsMutationLock) { pendingTargetAddresses.remove(mac) }
+            }
         }
     }
 
