@@ -1,0 +1,1 @@
+Extend Home Assistant’s Bluetooth range with a spare Android phone

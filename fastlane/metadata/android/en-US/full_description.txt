@@ -1,0 +1,7 @@
+Have a Bluetooth sensor that Home Assistant can’t reach? Leave a spare Android phone near it. The phone forwards Bluetooth Low Energy (BLE) broadcasts over your network and lets Home Assistant connect to supported devices through its ESPHome integration.
+
+Start the proxy on the phone, then open Devices & services in Home Assistant. Select the discovered ESPHome device or enter the phone’s IP address and port 6053. When prompted, copy the encryption key from Connection details on the phone.
+
+You can filter which devices the proxy forwards, check how many broadcasts it has sent, and inspect connection logs. On Android 7 and later, you can also start or stop the proxy from Quick Settings.
+
+You’ll need Android 5.0 or later, Bluetooth LE, and a network connection to Home Assistant. Android can pause general Bluetooth discovery when the screen is off. Save the devices you want to keep scanning for under Managed devices before locking the phone.

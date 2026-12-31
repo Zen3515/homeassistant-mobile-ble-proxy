@@ -51,3 +51,27 @@ To encode an existing keystore on Linux, run the following outside the repositor
 ```bash
 base64 -w 0 android-release.jks > android-release.jks.base64
 ```
+
+## Prepare a release for F-Droid
+
+Before tagging, update the [English store listing](../fastlane/metadata/android/en-US/) and add release notes in `changelogs/<versionCode>.txt` (up to 500 characters). F-Droid reads these files from the commit it builds. Keep the APK filename and the generated `versionCode` line in the GitHub release notes intact. The update check reads the tag and code from GitHub’s [latest stable release](https://api.github.com/repos/Zen3515/homeassistant-mobile-ble-proxy/releases/latest), so a prerelease won’t trigger an update.
+
+After promoting a release to stable, run the following in the `fdroiddata` checkout with [fdroidserver](https://gitlab.com/fdroid/fdroidserver) installed. Use `--allow-dirty` only when the pending change is your own packaging recipe.
+
+```bash
+id=com.zen3515.homeassistant_mobile_ble_proxy
+fdroid checkupdates --auto --allow-dirty "$id"
+```
+
+For the initial submission, keep only the newest entry under `Builds` and verify that its full commit hash matches the stable tag. Then run the packaging checks.
+
+```bash
+fdroid rewritemeta "$id"
+fdroid lint "$id"
+python3 tools/check-fastlane.py "$id"
+fdroid build --test --latest --scan-binary "$id"
+code=$(awk '/^CurrentVersionCode: / {print $2}' "metadata/$id.yml")
+fdroid scanner --exit-code "tmp/binaries/${id}_${code}.binary.apk"
+```
+
+Check the listing report for errors and verify that the build matched the signed GitHub APK and its allowed signer. F-Droid uses the public signing certificate for verification. Keep the private signing key in the existing release workflow.

@@ -38,6 +38,11 @@ android {
         }
     }
 
+    // F-Droid flags the encrypted Google Play dependency block in signed APKs.
+    dependenciesInfo {
+        includeInApk = false
+    }
+
     defaultConfig {
         applicationId = "com.zen3515.homeassistant_mobile_ble_proxy"
         minSdk = 21

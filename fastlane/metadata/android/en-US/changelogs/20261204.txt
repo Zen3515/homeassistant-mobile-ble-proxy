@@ -1,0 +1,1 @@
+The proxy now recovers from more Bluetooth interruptions and falls back to another configured network when the VPN disconnects. This release also improves scanning for saved devices while the screen is off, ESPHome discovery and Bluetooth connections during Matter setup.

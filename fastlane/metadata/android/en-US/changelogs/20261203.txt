@@ -1,0 +1,1 @@
+The redesigned Overview shows the proxy status, connected clients and forwarded broadcasts. Find connection details in one place, filter the event log and manage device settings from the new configuration screen.

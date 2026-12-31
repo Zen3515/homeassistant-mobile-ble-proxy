@@ -1,0 +1,1 @@
+The APK now omits Google Play dependency metadata for F-Droid compatibility. Since the last stable release, the proxy also recovers from more Bluetooth interruptions, falls back to another configured network when the VPN disconnects and improves BLE connections during Matter setup.
